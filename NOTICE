@@ -1,0 +1,8 @@
+This repository contains overlay / port files derived from and intended to be used
+with catplay-labs/catplay-firmware and the CatPlay (carlinkit-otalib) components by
+catplay-labs. Upstream does not publish an explicit license file; these additions are
+shared as-is for interoperability and research, and upstream's terms govern the
+derived portions.
+
+Provided without warranty of any kind. Not affiliated with or endorsed by Baseus,
+catplay-labs, Peugeot / PSA / Stellantis, or Apple. CarPlay is a trademark of Apple Inc.

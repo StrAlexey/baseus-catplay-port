@@ -1,0 +1,302 @@
+diff --git a/meta-carplay/recipes-bsp/carlinkit-otalib/carlinkit-otalib_git.bb b/meta-carplay/recipes-bsp/carlinkit-otalib/carlinkit-otalib_git.bb
+index 0211141..98173d2 100644
+--- a/meta-carplay/recipes-bsp/carlinkit-otalib/carlinkit-otalib_git.bb
++++ b/meta-carplay/recipes-bsp/carlinkit-otalib/carlinkit-otalib_git.bb
+@@ -53,6 +53,7 @@ SRC_URI += "\
+     file://src/boot/boot_tail.rs \
+     file://src/boot/overlay_init.rs \
+     file://src/boot/boot_ultra.rs \
++    file://src/boot/fel_button.rs \
+     file://src/boot/mod.rs \
+     file://src/boot/recovery_gadget.rs \
+     file://src/boot/sysctl.rs \
+diff --git a/meta-carplay/recipes-bsp/carlinkit-otalib/src/boot/boot_ultra.rs b/meta-carplay/recipes-bsp/carlinkit-otalib/src/boot/boot_ultra.rs
+index 7e60a06..aa8469e 100644
+--- a/meta-carplay/recipes-bsp/carlinkit-otalib/src/boot/boot_ultra.rs
++++ b/meta-carplay/recipes-bsp/carlinkit-otalib/src/boot/boot_ultra.rs
+@@ -30,6 +30,11 @@ impl BootUltra {
+         let params = BootParams::load();
+         let platform = BootPlatform::detect();
+         dmesg!("[boot] Platform: {platform:?}");
++
++        // CATPLAY: button held at boot -> FEL (USB recovery), like the stock dongle.
++        if let BootPlatform::V851 = platform {
++            crate::boot::FelButton::check_and_maybe_fel();
++        }
+         let boot = match platform.params(&params) {
+             Ok(boot) => boot,
+             Err(err) => {
+@@ -54,6 +59,17 @@ impl BootUltra {
+             }
+         }
+ 
++        // CATPLAY: on V851 carlinkit is the only thing that can light the status
++        // LED. The kernel leds-group-multicolor driver sets rgb:status to 0 at probe
++        // and nothing else writes it (unlike imx, which calls setup_rgb above).
++        // rgb:status = gpio-leds PA6/7/8. PA6 is a common/enable (active-low),
++        // not red: all three must be driven (1 1 1) to get steady cyan (verified live).
++        if let BootPlatform::V851 = platform {
++            dmesg!("[boot] Setting status LED (cyan)");
++            let _ = SystemUtil::run_shell("echo 1 1 1 > /sys/class/leds/rgb:status/multi_intensity");
++            let _ = SystemUtil::run_shell("echo 1 > /sys/class/leds/rgb:status/brightness");
++        }
++
+         let target = boot.target;
+ 
+         let mut persist_config = PersistConfig::default();
+diff --git a/meta-carplay/recipes-bsp/carlinkit-otalib/src/boot/mod.rs b/meta-carplay/recipes-bsp/carlinkit-otalib/src/boot/mod.rs
+index 2d56b69..3fcd83a 100644
+--- a/meta-carplay/recipes-bsp/carlinkit-otalib/src/boot/mod.rs
++++ b/meta-carplay/recipes-bsp/carlinkit-otalib/src/boot/mod.rs
+@@ -8,9 +8,11 @@ pub mod boot_radio;
+ mod boot_tail;
+ mod overlay_init;
+ pub mod boot_ultra;
++pub mod fel_button;
+ pub mod persist_config;
+ pub mod recovery_gadget;
+ mod sysctl;
+ mod udhcpd;
+ pub use boot_params::{BootHardware, BootParams};
+ pub use boot_ultra::*;
++pub use fel_button::FelButton;
+diff --git a/meta-sunxi/conf/machine/include/v851s3/flash-nor.conf b/meta-sunxi/conf/machine/include/v851s3/flash-nor.conf
+index cf17fb3..c2fe759 100644
+--- a/meta-sunxi/conf/machine/include/v851s3/flash-nor.conf
++++ b/meta-sunxi/conf/machine/include/v851s3/flash-nor.conf
+@@ -1,15 +1,23 @@
+-# Not used for now
+-require conf/system/include/c2a/machine-boot/fit-erofs-light.conf
+-
+-C2A_FLASH_SIZE_BYTES = "${@16 * 1024 * 1024}"
+-V851_BOOTLOADER_BIN = "${DEPLOY_DIR_IMAGE}/${MACHINE}-u-boot-spl.egon.bin"
+-V851_KERNEL_BIN = "${DEPLOY_DIR_IMAGE}/fitImage"
+-V851_ROOTFS_BIN = "${DEPLOY_DIR_IMAGE}/${C2A_INITRAMFS_IMAGE}-${MACHINE}.erofs-lz4hc"
+-V851_PERSIST_BIN = "${C2A_WIC_ROOTFS_PATH}"
+-
+-C2A_FLASH_PARTITIONS = "\
+-    ${V851_BOOTLOADER_BIN} 0x00000000 0x00100000 \
+-    ${V851_KERNEL_BIN}     0x00200000 0x00800000 \
+-    ${V851_ROOTFS_BIN}     0x00a00000 0x01000000 \
+-    ${V851_PERSIST_BIN}    0x01a00000 0x01000000 \
+-"
++# Modern 16 MiB SPI-NOR firmware layout for V851s3 boards.
++# NOR counterpart of flash-nand.conf, modelled on the v821 NOR path.
++#
++# Layout (managed via mtdparts, from spinor-modern.conf):
++#   boot0   128 KiB  SPL / eGON bootloader
++#   kernel  15 MiB   FIT image with kernel + DTB + embedded EROFS rootfs
++#   persist tail     writable config area
++# The kernel is MTD partition index 1, so the fit-erofs-mtd default root device
++# (/dev/mtdfitro1) already matches -- no C2A_FITRO_DEVICE override needed.
++
++require conf/system/include/c2a/mtd/spinor-modern.conf
++
++# v851s3 u-boot build output (SPL eGON image), same artifact name as the NAND
++# path. NOTE(verify): v851s_defconfig is tuned for the AIC NAND board; booting
++# from SPI NOR may require SPI-NOR support in the SPL. Confirm the stock boot
++# chain from the NOR dump before flashing, and add a NOR u-boot defconfig if
++# the SPL cannot read NOR.
++C2A_MTD_UBOOT_BIN = "${DEPLOY_DIR_IMAGE}/${MACHINE}-u-boot-spl.egon.bin"
++
++# Persist tail is JFFS2 on NOR (4 KiB erase blocks), as on the v821 NOR path.
++JFFS2_ERASEBLOCK = "0x1000"
++
++C2A_OTA_METADATA ?= ""
+diff --git a/meta-sunxi/conf/machine/include/v851s3/kernel.conf b/meta-sunxi/conf/machine/include/v851s3/kernel.conf
+index 9f9bdf6..68712cc 100644
+--- a/meta-sunxi/conf/machine/include/v851s3/kernel.conf
++++ b/meta-sunxi/conf/machine/include/v851s3/kernel.conf
+@@ -11,6 +11,6 @@ UBOOT_ARCH = "arm"
+ # V851 DRAM starts at 0x40000000; use the ARM boot protocol kernel address.
+ UBOOT_ENTRYPOINT = "0x40008000"
+ # Keep the DTB outside the kernel decompression and BSS areas.
+-UBOOT_DTB_LOADADDRESS = "0x47000000"
++UBOOT_DTB_LOADADDRESS = "0x43000000"
+ FIT_CONF_DEFAULT_DTB = "v851s3-aic8800d80.dtb"
+ FIT_CONF_DEFAULT_DTB:v553 = "v553-aic8800d80.dtb"
+diff --git a/meta-sunxi/recipes-bsp/u-boot/files/v851s3/v851s_defconfig b/meta-sunxi/recipes-bsp/u-boot/files/v851s3/v851s_defconfig
+index af235e3..36475f3 100644
+--- a/meta-sunxi/recipes-bsp/u-boot/files/v851s3/v851s_defconfig
++++ b/meta-sunxi/recipes-bsp/u-boot/files/v851s3/v851s_defconfig
+@@ -20,14 +20,14 @@ CONFIG_LTO=y
+ CONFIG_SPL_MAX_SIZE=0x1dfa0
+ CONFIG_SPL_SIZE_LIMIT=0x1dfa0
+ CONFIG_EGON_MAX_SIZE=0x1e000
+-CONFIG_DRAM_SUNXI_ODT_EN=0x1
+-CONFIG_DRAM_SUNXI_TPR11=0x00120000
+-CONFIG_DRAM_SUNXI_TPR12=0x00000057
+-CONFIG_DRAM_SUNXI_TPR13=0xb4086103
++CONFIG_DRAM_SUNXI_ODT_EN=0x0
++CONFIG_DRAM_SUNXI_TPR11=0x00000022
++CONFIG_DRAM_SUNXI_TPR12=0x00000077
++CONFIG_DRAM_SUNXI_TPR13=0x34000100
+ CONFIG_MACH_SUN8I_V851S=y
+ CONFIG_SUNXI_FEL_RECOVERY=y
+-CONFIG_DRAM_CLK=936
+-CONFIG_DRAM_ZQ=8092667
++CONFIG_DRAM_CLK=533
++CONFIG_DRAM_ZQ=8092665
+ CONFIG_SUNXI_MINIMUM_DRAM_MB=128
+ # CONFIG_SPL_SPI_SUNXI is not set
+ # CONFIG_SPL_SUNXI_SPI_NAND is not set
+@@ -138,16 +138,16 @@ CONFIG_NO_NET=y
+ # CONFIG_CMDLINE_EDITING is not set
+ # CONFIG_AUTO_COMPLETE is not set
+ # CONFIG_SYS_LONGHELP is not set
+-CONFIG_DRAM_SUNXI_PARA2=0x00800000
+-CONFIG_DRAM_SUNXI_PARA1=0x10d2
+-CONFIG_DRAM_SUNXI_MR0=0x00001e14
+-CONFIG_DRAM_SUNXI_MR1=0x42
+-CONFIG_DRAM_SUNXI_MR2=0x20
+-CONFIG_DRAM_SUNXI_TPR4=0x1000
++CONFIG_DRAM_SUNXI_PARA2=0x00000000
++CONFIG_DRAM_SUNXI_PARA1=0x000000d2
++CONFIG_DRAM_SUNXI_MR0=0x00000e73
++CONFIG_DRAM_SUNXI_MR1=0x00000002
++CONFIG_DRAM_SUNXI_MR2=0x00000000
++CONFIG_DRAM_SUNXI_TPR4=0x00000000
+ CONFIG_DRAM_SUNXI_TPR7=0x1621121e
+-CONFIG_DRAM_SUNXI_TPR0=0x004899d7
+-CONFIG_DRAM_SUNXI_TPR1=0x01c241d0
+-CONFIG_DRAM_SUNXI_TPR2=0x000a4039
++CONFIG_DRAM_SUNXI_TPR0=0x00471992
++CONFIG_DRAM_SUNXI_TPR1=0x0131a10c
++CONFIG_DRAM_SUNXI_TPR2=0x00057041
+ CONFIG_DRAM_SUNXI_TPR3=0xb4787896
+ CONFIG_SPI=y
+ # CONFIG_SHA256 is not set
+@@ -160,3 +160,4 @@ CONFIG_SPL_SUNXI_SPIF_NAND_MODE=0
+ CONFIG_SPL_SUNXI_SPIF_NAND_SAMPLE_MODE=0
+ CONFIG_SPL_SUNXI_SPIF_NAND_SAMPLE_DELAY=25
+ CONFIG_SPL_SUNXI_SPIF_NAND_DTR=y
++CONFIG_SUNXI_DRAM_TYPE_DDR2=y
+diff --git a/meta-sunxi/recipes-bsp/u-boot/u-boot_%.bbappend b/meta-sunxi/recipes-bsp/u-boot/u-boot_%.bbappend
+index d6bbb58..008af8c 100644
+--- a/meta-sunxi/recipes-bsp/u-boot/u-boot_%.bbappend
++++ b/meta-sunxi/recipes-bsp/u-boot/u-boot_%.bbappend
+@@ -181,6 +181,7 @@ C2A_UBOOT_V851_FILES = " \
+     file://v851s_defconfig_fel \
+     file://v851s_defconfig_staging \
+     file://v851s_defconfig_staging_proper \
++    file://v851s_defconfig_nor \
+ "
+ 
+ C2A_UBOOT_V821_FILES = " \
+@@ -217,7 +218,6 @@ v851_apply_soc_overlay() {
+     fi
+ }
+ 
+-
+ python c2a_uboot_install_common_files() {
+     import pathlib
+     import shutil
+@@ -241,16 +241,55 @@ do_compile:v851s() {
+     set -eu
+     jobs="${PARALLEL_MAKE:-8}"
+ 
++    # NOR boot: the plain SPI-NOR SPL loader (spl_spi_load_image) loads the
++    # kernel FIT from CONFIG_SYS_SPI_U_BOOT_OFFS via spl_load_simple_fit, the
++    # same OS-capable path the SPI-NAND loader uses, so Falcon/SPL_OS_BOOT works
++    # from NOR too. Drop the upstream compile-time guard that refuses it.
++    sed -i '/^#if defined(CONFIG_SPL_OS_BOOT) && !defined(CONFIG_SPL_SUNXI_SPI_NAND)$/,/^#endif$/d' \
++        "${S}/arch/arm/mach-sunxi/spl_spi_sunxi.c"
++
++    # CATPLAY: V851S DDR2 vendor boot0 timing override. The ns_to_t-based DDR2
++    # timing in dram_sun20i_d1.c diverges from the vendor boot0 for this DDR2
++    # (confirmed by reading xfel-initialised PHY regs): tcwl 0 vs 3, trtp,
++    # tdinit (ptr3/ptr4), trefi/trfc. Force the exact vendor register values.
++    cat > "${WORKDIR}/ddr2_timing_fix.py" <<'PYEOF'
++import sys
++f = sys.argv[1]
++s = open(f).read()
++a = '\twritel((trefi << 15) & 0x0fff0000, &mctl_phy->rfshctl1);\n}'
++assert s.count(a) == 1, 'anchor count %d' % s.count(a)
++o = ('\twritel((trefi << 15) & 0x0fff0000, &mctl_phy->rfshctl1);\n'
++     '\n'
++     '\t/* CATPLAY: V851S DDR2 vendor boot0 timing (from xfel ddr PHY reg\n'
++     '\t * dump). The ns_to_t computation above diverges for this DDR2\n'
++     '\t * (tcwl 0 vs 3, trtp, tdinit, trefi/trfc); force vendor values. */\n'
++     '\tif (IS_ENABLED(CONFIG_MACH_SUN8I_V851S) &&\n'
++     '\t    para->type == SUNXI_DRAM_TYPE_DDR2) {\n'
++     '\t\twritel(0x10933901, &mctl_phy->ptr3);\n'
++     '\t\twritel(0x21119c81, &mctl_phy->ptr4);\n'
++     '\t\twritel(0x00020312, &mctl_phy->dramtmg1);\n'
++     '\t\twritel(0x03040408, &mctl_phy->dramtmg2);\n'
++     '\t\twritel(0x00410057, &mctl_phy->rfshtmg);\n'
++     '\t}\n'
++     '}')
++s = s.replace(a, o, 1)
++open(f, 'w').write(s)
++print('CATPLAY DDR2 timing override applied')
++PYEOF
++    python3 "${WORKDIR}/ddr2_timing_fix.py" "${S}/drivers/ram/sunxi/dram_sun20i_d1.c"
++
+     rm -rf "${B}/v851-main" "${B}/v851-fel" "${B}/v851-staging" \
+         "${B}/v851-staging-proper"
+     mkdir -p "${B}/v851-main" "${B}/v851-fel" "${B}/v851-staging" \
+         "${B}/v851-staging-proper"
+     oe_runmake -C "${S}" O="${B}/v851-main" CROSS_COMPILE="${TARGET_PREFIX}" v851s_defconfig
++    "${S}/scripts/kconfig/merge_config.sh" -m -O "${B}/v851-main" \
++        "${B}/v851-main/.config" "${UNPACKDIR}/v851s_defconfig_nor"
++    oe_runmake -C "${S}" O="${B}/v851-main" CROSS_COMPILE="${TARGET_PREFIX}" olddefconfig
+     v851_apply_soc_overlay "${B}/v851-main"
+     grep -q '^# CONFIG_SPL_RAM_DEVICE is not set$' "${B}/v851-main/.config"
+     grep -q '^# CONFIG_SPL_SUNXI_FORCE_BOOT_DEVICE is not set$' "${B}/v851-main/.config"
+-    grep -q '^CONFIG_SPL_SUNXI_SPIF_NAND=y$' "${B}/v851-main/.config"
+-    grep -q '^# CONFIG_SPL_SUNXI_SPI_NAND is not set$' "${B}/v851-main/.config"
++    grep -q '^CONFIG_SPL_SPI_SUNXI=y$' "${B}/v851-main/.config"
+     grep -q '^CONFIG_EGON_MAX_SIZE=0x1e000$' "${B}/v851-main/.config"
+     grep -Fq 'CONFIG_BOOTCOMMAND="bootm 0x41000000"' "${B}/v851-main/.config"
+     oe_runmake -C "${S}" O="${B}/v851-main" CROSS_COMPILE="${TARGET_PREFIX}" \
+@@ -258,6 +297,7 @@ do_compile:v851s() {
+     oe_runmake -C "${S}" O="${B}/v851-main" CROSS_COMPILE="${TARGET_PREFIX}" \
+         KCFLAGS=-O3 NPROC=8 LTO_FINAL_LDFLAGS="-fuse-linker-plugin -flto=2 -no-pie" -j"$jobs" spl/sunxi-spl.bin
+     install -Dm0644 "${B}/v851-main/spl/sunxi-spl.bin" "${B}/${MACHINE}-u-boot-spl.egon.bin"
++
+     oe_runmake -C "${S}" O="${B}/v851-fel" CROSS_COMPILE="${TARGET_PREFIX}" v851s_defconfig
+     "${S}/scripts/kconfig/merge_config.sh" -m -O "${B}/v851-fel" \
+         "${B}/v851-fel/.config" "${UNPACKDIR}/v851s_defconfig_fel"
+diff --git a/meta-sunxi/recipes-kernel/linux-sunxi/files/v851s_defconfig b/meta-sunxi/recipes-kernel/linux-sunxi/files/v851s_defconfig
+index 350cb89..8f7b4fd 100644
+--- a/meta-sunxi/recipes-kernel/linux-sunxi/files/v851s_defconfig
++++ b/meta-sunxi/recipes-kernel/linux-sunxi/files/v851s_defconfig
+@@ -2502,7 +2502,10 @@ CONFIG_MMC_SUNXI=m
+ # CONFIG_MMC_HSQ is not set
+ # CONFIG_MMC_MTK is not set
+ # CONFIG_MEMSTICK is not set
+-# CONFIG_NEW_LEDS is not set
++CONFIG_NEW_LEDS=y
++CONFIG_LEDS_CLASS=y
++CONFIG_LEDS_CLASS_MULTICOLOR=y
++CONFIG_LEDS_WS2812B=y
+ # CONFIG_ACCESSIBILITY is not set
+ # CONFIG_INFINIBAND is not set
+ CONFIG_EDAC_ATOMIC_SCRUB=y
+@@ -3648,3 +3651,5 @@ CONFIG_ARCH_USE_MEMTEST=y
+ # end of Kernel hacking
+ 
+ CONFIG_IO_URING_BPF=y
++CONFIG_LEDS_GPIO=y
++CONFIG_LEDS_GROUP_MULTICOLOR=y
+diff --git a/meta-sunxi/recipes-kernel/sunxi-dtb/sunxi-dtb_git.bb b/meta-sunxi/recipes-kernel/sunxi-dtb/sunxi-dtb_git.bb
+index 3c05cd2..43a6bbb 100644
+--- a/meta-sunxi/recipes-kernel/sunxi-dtb/sunxi-dtb_git.bb
++++ b/meta-sunxi/recipes-kernel/sunxi-dtb/sunxi-dtb_git.bb
+@@ -4,6 +4,7 @@ LIC_FILES_CHKSUM = "file://${COMMON_LICENSE_DIR}/GPL-2.0-only;md5=801f80980d171d
+ 
+ FILESEXTRAPATHS:prepend := "${THISDIR}/files:"
+ DT_BOARD = "v851s3-aic8800d80"
++DT_BOARD:v851s3-rtl8733bs = "v851s3-rtl8733bs"
+ DT_BOARD:v553 = "v553-aic8800d80"
+ DT_BOARD:woo = "${@d.getVar('MACHINE').removesuffix('-recov')}"
+ DT_BOARD:anyka = "ak3918av130-aic8800d80"
+@@ -28,7 +29,7 @@ DT_INCLUDE:append = " \
+ DT_INCLUDE:append:imx6ul = " ${STAGING_KERNEL_DIR}/arch/${ARCH}/boot/dts/nxp/imx"
+ 
+ C2A_DTC_INTS:append:woo = " CARLINKIT_UBOOT_OFFSET_HEX CARLINKIT_UBOOT_SIZE_HEX CARLINKIT_UBOOT_CSF_OFFSET_HEX CARLINKIT_UBOOT_CSF_SIZE_HEX CARLINKIT_UBOOT_ENV_OFFSET_HEX CARLINKIT_UBOOT_ENV_SIZE_HEX"
+-COMPATIBLE_MACHINE = "^imx6ul-(bcm4335|bcm4358|rtl8822cs)$|^(v851s3-aic8800d80|v553-aic8800d80|v821b-(rtl8733bs|aic8800d80)|ak3918av130-aic8800d80|x1600-aic8800d80)(-recov)?$"
++COMPATIBLE_MACHINE = "^imx6ul-(bcm4335|bcm4358|rtl8822cs)$|^(v851s3-(aic8800d80|rtl8733bs)|v553-aic8800d80|v821b-(rtl8733bs|aic8800d80)|ak3918av130-aic8800d80|x1600-aic8800d80)(-recov)?$"
+ 
+ do_configure() {
+     if [ "${MACHINE}" != "${DT_BOARD}" ]; then
