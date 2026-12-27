@@ -35,10 +35,19 @@ Works:
 - Status LED driven (cyan) in normal operation.
 - USB FEL recovery by holding the dongle's button at power-on (no pad shorting).
 
-Open / in progress:
+- Track title, artist, album and cover on the head unit and the cluster.
+- The iPhone reconnects by itself after power-up, and pairs without a code (the head unit
+  does not show the dongle's screen until the user asks for it, so a code could not be seen).
+- Pairing and logs survive a power cut.
+- WiFi on a 40 MHz channel, like the stock firmware, with a fallback to 20 MHz.
 
-- Now-playing metadata (track title) not yet forwarded to the cluster / Music app.
-- An already-paired iPhone currently needs a Bluetooth re-pair to reconnect.
+Known limits:
+
+- For some tracks the iPhone first sends a placeholder cover and the real one about 10 s
+  later. The dongle forwards what it gets.
+- After flashing, unplug the dongle for a few seconds: Bluetooth does not come up after a
+  warm restart.
+- Tested with one car (Peugeot 508, NAC 44.06) and one iPhone.
 
 ## What's here
 
@@ -48,6 +57,8 @@ base commit `aa44339`. They are **not** a standalone buildable tree.
 
 - `files/` holds the new files this port adds, at their real paths in the layer tree.
 - `port.patch` holds the edits to files that already exist upstream.
+- `catplay.patch` holds the changes to the CatPlay program itself,
+  [`catplay-labs/catplay`](https://github.com/catplay-labs/catplay), base commit `bcbc40e`.
 
 New files (in `files/`):
 
@@ -59,6 +70,9 @@ New files (in `files/`):
   recovery: reads the ADC button on the SoC's GPADC and triggers USB recovery (FEL).
 - `meta-carplay/recipes-system/c2a-debug-shell/` — optional USB recovery / telnet shell
   for bring-up (off by default).
+- `meta-sunxi/recipes-kernel/linux-sunxi/files/drivers/spi/0004-...patch` — fix for the SPI
+  flash driver. A DMA whose length is not word aligned never finished and hung the flash, so
+  nothing written to `/persist` survived.
 
 Edited upstream files (see `port.patch`):
 
@@ -67,6 +81,21 @@ Edited upstream files (see `port.patch`):
 - `carlinkit-otalib` recipe + `boot_ultra.rs` / `mod.rs` — status LED in normal mode and
   the button-to-FEL hook.
 - `sunxi-dtb` recipe — register the board's device tree.
+- `linux-sunxi` recipe — add the SPI flash fix. `/persist` is JFFS2 with 64 KiB blocks.
+- `hostapd_templates.rs` / `hostapd_boot.rs` — the 40 MHz channel and its fallback.
+- `catplay.sh` — optional periodic sync of `/persist`.
+
+Changes to the program (see `catplay.patch`):
+
+- Now playing: title, artist, album and cover are passed to the car. Every cover gets a new
+  transfer id, because the NAC caches covers by id.
+- An offered cover is answered with Pause and accepted 0.2 s later, as the NAC itself does
+  (`CATPLAY_COVER_HOLD_MS` changes the delay).
+- Bluetooth: code-free pairing, automatic reconnect, and pairing again when the iPhone has
+  forgotten the dongle.
+- The dongle asks the head unit for the screen when it is plugged in, and shows a start picture.
+- The cluster gets its own day/night state.
+- The log is kept in `/persist/catplay_c2a.log`: 5 files of 64 KiB at most, oldest dropped first.
 
 ## Apply
 
@@ -76,6 +105,13 @@ On a checkout of `catplay-labs/catplay-firmware` at commit `aa44339`:
 cd /path/to/catplay-firmware
 git apply /path/to/port.patch
 cp -r /path/to/this-repo/files/* .
+```
+
+On a checkout of `catplay-labs/catplay` at commit `bcbc40e`:
+
+```sh
+cd /path/to/catplay
+git apply /path/to/catplay.patch
 ```
 
 ## Build
@@ -100,6 +136,14 @@ The V851s3 has an on-chip USB recovery mode (FEL); no serial needed.
 ```sh
 xfel spinor write 0 v851s3-rtl8733bs.c2aflash
 xfel reset
+```
+
+Writing the whole image also erases the pairing. To update and keep it, write only the part
+between `boot0` and `/persist` (0x20000 to 0xF20000):
+
+```sh
+dd if=v851s3-rtl8733bs.c2aflash of=kernel.bin bs=65536 skip=2 count=240
+xfel spinor write 0x20000 kernel.bin
 ```
 
 If the first `reset` reports "No FEL device found", that just means it already left

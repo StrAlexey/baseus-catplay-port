@@ -1,0 +1,2927 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 9ed002f..1f26a28 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -275,6 +275,7 @@ dependencies = [
+  "catplay_iap2_usb_host",
+  "catplay_intra",
+  "catplay_mfi",
++ "catplay_tokio",
+  "catplay_tracing",
+  "catplay_tracing_macro",
+  "catplay_util",
+diff --git a/async/catplay_iap2_client/src/csm_client_handle.rs b/async/catplay_iap2_client/src/csm_client_handle.rs
+index 39cc12e..7886598 100644
+--- a/async/catplay_iap2_client/src/csm_client_handle.rs
++++ b/async/catplay_iap2_client/src/csm_client_handle.rs
+@@ -61,6 +61,9 @@ pub trait CsmClientHandle: Send + Sync {
+     fn send_file_reserve(&self) -> Option<u8>;
+ 
+     fn send_file(&self, file_id: u8, file_type: u16, setup_data: &[u8], source: Vec<u8>);
++
++    /// Withdraws a reserved or offered file. Harmless if its transfer is already over.
++    fn send_file_cancel(&self, _file_id: u8) {}
+ }
+ 
+ pub type CsmClientHandleRef = Arc<dyn CsmClientHandle>;
+diff --git a/async/catplay_iap2_client/src/tokio/async_client.rs b/async/catplay_iap2_client/src/tokio/async_client.rs
+index 735775e..9adf0f6 100644
+--- a/async/catplay_iap2_client/src/tokio/async_client.rs
++++ b/async/catplay_iap2_client/src/tokio/async_client.rs
+@@ -1,6 +1,7 @@
+ use std::{
+-    collections::BTreeMap,
+-    sync::{Arc, Mutex},
++    collections::{BTreeMap, hash_map::RandomState},
++    hash::{BuildHasher, Hasher},
++    sync::{Arc, Mutex, Once, OnceLock},
+     time::Duration,
+ };
+ 
+@@ -8,7 +9,7 @@ use bytes::BytesMut;
+ use catplay_csm::decoder::{AsCsmPacket, CsmPacketBox, CsmPacketRegistry};
+ use catplay_iap2_link::{
+     LinkEvent, LinkLayer, LinkStatus, PacketCoder, PacketFrame,
+-    files::{FileTransferEvent, FileTransferOutgoingSource, FileTransferReserved},
++    files::{FileTransferEvent, FileTransferOutgoingSource, FileTransferReserved, seed_server_file_ids},
+ };
+ use catplay_lingo::{
+     link_layer::LinkLayer as LingoLinkLayer,
+@@ -186,6 +187,11 @@ impl CsmClientHandle for AsyncHandle {
+         );
+         self.notify.notify();
+     }
++
++    fn send_file_cancel(&self, file_id: u8) {
++        self.link.lock().unwrap().files().withdraw_file(file_id);
++        self.notify.notify();
++    }
+ }
+ 
+ impl CsmClient for AsyncClient {
+@@ -216,6 +222,19 @@ impl AsyncClientDrain {
+     }
+ }
+ 
++/// How long an offer of the iPhone waits before we take it, the same as the head unit does on its own.
++/// Longer only delays the cover: whether it is the real one is settled before the offer.
++fn offer_hold() -> Duration {
++    static HOLD: OnceLock<Duration> = OnceLock::new();
++    *HOLD.get_or_init(|| {
++        let ms = std::env::var("CATPLAY_COVER_HOLD_MS")
++            .ok()
++            .and_then(|v| v.parse().ok())
++            .unwrap_or(200);
++        Duration::from_millis(ms)
++    })
++}
++
+ struct InflightFileTransfer {
+     size: u64,
+     file_type: u16,
+@@ -225,12 +244,19 @@ struct InflightFileTransfer {
+ 
+ impl AsyncClient {
+     pub fn new(server: bool, remote: CsmRemote, session: CsmSessionBox) -> (Self, AsyncClientDrain) {
++        static SEED_FILE_IDS: Once = Once::new();
++        SEED_FILE_IDS.call_once(|| seed_server_file_ids(RandomState::new().build_hasher().finish() as u8 | 0x80));
++
+         let (link_events_tx, link_events_rx) = mpsc::unbounded();
+         let notify = Notify::new();
+ 
+         let link = Arc::new(Mutex::new(LinkLayer::new(server, move |ev| {
+             let _ = link_events_tx.unbounded_send(ev);
+         })));
++        // Only the iPhone's files are held, never those of the car
++        if !server && !offer_hold().is_zero() {
++            link.lock().unwrap().files().hold_file_offers(true);
++        }
+         let lingo = Arc::new(Mutex::new(LingoLinkLayer::with_role(server)));
+ 
+         let tx = mpsc::unbounded();
+@@ -334,6 +360,16 @@ impl AsyncClient {
+                     },
+                 );
+ 
++                if !self.server && size > 0 && !offer_hold().is_zero() {
++                    let link = self.link.clone();
++                    let notify = self.notify.clone();
++                    tokio::spawn(async move {
++                        tokio::time::sleep(offer_hold()).await;
++                        link.lock().unwrap().files().accept_file_rx(id);
++                        notify.notify();
++                    });
++                }
++
+                 // TODO: don't blindly accept file transfers as this could cause uncontrolled memory usage
+ 
+                 Some((
+@@ -375,6 +411,10 @@ impl AsyncClient {
+                     false => None,
+                 }
+             }
++            // The car gave up on a file of ours
++            FileTransferEvent::Cancel | FileTransferEvent::Failure if self.server && id >= 128 => {
++                Some((id, CsmFileTransferEvent::Cancelled {}))
++            }
+             FileTransferEvent::Cancel => {
+                 // Mark transfer as failed
+                 match self.files.remove(&id).is_some() {
+diff --git a/bluetooth/catplay_bt/src/bluez_manager.rs b/bluetooth/catplay_bt/src/bluez_manager.rs
+index 6745d02..5e54ad7 100644
+--- a/bluetooth/catplay_bt/src/bluez_manager.rs
++++ b/bluetooth/catplay_bt/src/bluez_manager.rs
+@@ -4,7 +4,7 @@ use dbus::channel::MatchingReceiver;
+ use dbus::message::MatchRule;
+ use dbus::nonblock::{Proxy, SyncConnection};
+ use dbus_crossroads::Crossroads;
+-use log::{debug, info};
++use log::{debug, info, warn};
+ use macaddr::MacAddr6;
+ use std::{
+     collections::HashMap,
+@@ -56,6 +56,8 @@ pub struct BluezManager {
+ 
+     iap2_conn: Option<DbusConnection>,
+     iap2_registered: Arc<AtomicU32>,
++
++    events_conn: Option<DbusConnection>,
+ }
+ 
+ #[derive(thiserror::Error, Debug)]
+@@ -71,6 +73,20 @@ pub enum BluezError {
+ }
+ pub type BluezResult<T> = Result<T, BluezError>;
+ 
++impl BluezError {
++    /// The phone refused our link key: it has forgotten us and has to pair again.
++    pub fn is_key_missing(&self) -> bool {
++        matches!(self, Self::Dbus(err) if err.message() == Some("br-connection-key-missing"))
++    }
++}
++
++#[test]
++fn only_a_refused_link_key_counts_as_key_missing() {
++    let failed = |text: &str| BluezError::Dbus(dbus::Error::new_failed(text));
++    assert!(failed("br-connection-key-missing").is_key_missing());
++    assert!(!failed("br-connection-page-timeout").is_key_missing());
++}
++
+ pub(crate) fn bluez_parse_path(path: &str) -> Option<(String, String)> {
+     // "/org/bluez/hci0/dev_AA:BB:CC:DD:EE:FF"
+     let parts: Vec<&str> = path.trim_matches('/').split('/').collect();
+@@ -107,6 +123,8 @@ impl BluezManager {
+ 
+             iap2_conn: None,
+             iap2_registered: Arc::new(AtomicU32::new(0)),
++
++            events_conn: None,
+         }
+     }
+ 
+@@ -314,7 +332,7 @@ impl BluezManager {
+         )));
+         register_pin_agent_interface(&mut cr, agent_path, agent);
+ 
+-        conn.conn.start_receive(
++        let receiver = conn.conn.start_receive(
+             MatchRule::new_method_call(),
+             Box::new(move |msg, c| {
+                 if let Err(err) = cr.handle_message(msg, c) {
+@@ -335,15 +353,24 @@ impl BluezManager {
+             .method_call(
+                 "org.bluez.AgentManager1",
+                 "RegisterAgent",
+-                (agent_path_obj.clone(), "KeyboardDisplay".to_string()),
++                // Code-free pairing. With a code, the iPhone waits for a confirmation in its own dialog and drops the link
++                // after 30 s, and our half of the code could only be shown on a car screen that may not be ours yet.
++                (agent_path_obj.clone(), "NoInputNoOutput".to_string()),
+             )
+             .await;
+-        register_agent.inspect_err(|_| self.unregister_pin_agent())?;
++        // The receiver holds the connection itself, so a failed attempt would leave it open for good
++        register_agent.inspect_err(|_| {
++            conn.conn.stop_receive(receiver);
++            self.unregister_pin_agent();
++        })?;
+ 
+         let default_agent: Result<(), dbus::Error> = proxy
+             .method_call("org.bluez.AgentManager1", "RequestDefaultAgent", (agent_path_obj,))
+             .await;
+-        default_agent.inspect_err(|_| self.unregister_pin_agent())?;
++        default_agent.inspect_err(|_| {
++            conn.conn.stop_receive(receiver);
++            self.unregister_pin_agent();
++        })?;
+ 
+         self.agent_store = Some(agent_store);
+         self.agent_conn = Some(conn);
+@@ -448,4 +475,118 @@ impl BluezManager {
+ 
+         Ok(())
+     }
++
++    /// D-Bus paths of the devices BlueZ holds link keys for.
++    pub async fn bonded_devices() -> BluezResult<Vec<String>> {
++        type Objects = HashMap<dbus::Path<'static>, HashMap<String, dbus::arg::PropMap>>;
++
++        let conn = Self::open_client_connection().await?;
++        let proxy = Proxy::new("org.bluez", "/", Duration::from_secs(5), conn.conn.clone());
++        let (objects,): (Objects,) = proxy
++            .method_call("org.freedesktop.DBus.ObjectManager", "GetManagedObjects", ())
++            .await?;
++
++        Ok(objects
++            .into_iter()
++            .filter(|(_, interfaces)| {
++                interfaces
++                    .get("org.bluez.Device1")
++                    .and_then(|props| props.get("Bonded"))
++                    .and_then(|value| value.0.as_i64())
++                    == Some(1)
++            })
++            .map(|(path, _)| path.to_string())
++            .collect())
++    }
++
++    /// Without Trusted, BlueZ drops the link key when the phone rejects a connection.
++    pub async fn trust_bonded_devices() -> BluezResult<()> {
++        for device in Self::bonded_devices().await? {
++            BluezPinAgent::spawn_trust_after_pairing(device);
++        }
++        Ok(())
++    }
++
++    /// Logs every connection/pairing change of a peer and marks freshly paired phones as trusted: code-free
++    /// pairing completes in the kernel without asking the agent.
++    pub async fn watch_devices(&mut self) -> BluezResult<()> {
++        const KEYS: [&str; 5] = ["Connected", "Paired", "Bonded", "Trusted", "ServicesResolved"];
++
++        let conn = Self::open_client_connection().await?;
++        let mut rule = MatchRule::new_signal("org.freedesktop.DBus.Properties", "PropertiesChanged");
++        rule.path = Some("/org/bluez".into());
++        rule.path_is_namespace = true;
++        conn.conn.add_match_no_cb(&rule.match_str()).await?;
++        conn.conn.start_receive(
++            rule,
++            Box::new(|msg, _| {
++                if let Ok((iface, changed)) = msg.read2::<String, dbus::arg::PropMap>()
++                    && iface == "org.bluez.Device1"
++                {
++                    for key in KEYS {
++                        if let Some(value) = changed.get(key).and_then(|value| value.0.as_i64()) {
++                            let path = msg.path().map(|path| path.to_string()).unwrap_or_default();
++                            info!("Bluetooth {}: {key}={}", path.rsplit('/').next().unwrap_or_default(), value != 0);
++                            if key == "Bonded" && value != 0 {
++                                BluezPinAgent::spawn_trust_after_pairing(path);
++                            }
++                        }
++                    }
++                }
++                true
++            }),
++        );
++        self.events_conn = Some(conn);
++        Ok(())
++    }
++
++    /// Re-assert Trusted=true on a (previously paired) peer device. Without Trusted, BlueZ
++    /// can wipe the link keys when the phone rejects or does not answer a connection, after
++    /// which the phone must "forget" the dongle and re-pair. Idempotent; safe before paging.
++    pub async fn set_device_trusted(&self, adapter: &str, addr: &str) -> BluezResult<()> {
++        let conn = Self::open_client_connection().await?;
++
++        let device_path = format!("/org/bluez/{}/dev_{}", adapter, addr.replace(':', "_"));
++        let proxy = Proxy::new("org.bluez", device_path, Duration::from_secs(10), conn.conn.clone());
++
++        let set_prop: Result<(), dbus::Error> = proxy
++            .method_call(
++                "org.freedesktop.DBus.Properties",
++                "Set",
++                ("org.bluez.Device1", "Trusted".to_string(), Self::variant(true)),
++            )
++            .await;
++
++        set_prop?;
++
++        debug!("Re-asserted Trusted=true on device {}", addr);
++        Ok(())
++    }
++
++    /// Diagnostic read of (Paired, Bonded, Trusted) for a peer device; missing/unreadable
++    /// properties are reported as false.
++    pub async fn get_device_link_state(&self, adapter: &str, addr: &str) -> (bool, bool, bool) {
++        let device_path = format!("/org/bluez/{}/dev_{}", adapter, addr.replace(':', "_"));
++
++        let get = async |path: String, key: &str| -> bool {
++            let Ok(conn) = Self::open_client_connection().await else {
++                return false;
++            };
++            let proxy = Proxy::new("org.bluez", path, Duration::from_secs(2), conn.conn.clone());
++            let value: Result<(BluezValue,), dbus::Error> = proxy
++                .method_call("org.freedesktop.DBus.Properties", "Get", ("org.bluez.Device1", key.to_string()))
++                .await;
++            value
++                .ok()
++                .and_then(|(v,)| v.0.as_i64())
++                .map(|n| n != 0)
++                .unwrap_or(false)
++        };
++
++        (
++            get(device_path.clone(), "Paired").await,
++            get(device_path.clone(), "Bonded").await,
++            get(device_path, "Trusted").await,
++        )
++    }
+ }
+diff --git a/bluetooth/catplay_bt/src/bluez_pin_agent.rs b/bluetooth/catplay_bt/src/bluez_pin_agent.rs
+index 59c9c28..94fe604 100644
+--- a/bluetooth/catplay_bt/src/bluez_pin_agent.rs
++++ b/bluetooth/catplay_bt/src/bluez_pin_agent.rs
+@@ -11,7 +11,7 @@ use dbus::MethodErr;
+ use dbus::arg::{RefArg, Variant};
+ use dbus::nonblock::Proxy;
+ use dbus_crossroads::Crossroads;
+-use log::{debug, warn};
++use log::{debug, info, warn};
+ use tokio::sync::oneshot;
+ use tokio::time;
+ 
+@@ -44,7 +44,7 @@ impl PairingRequest {
+     }
+ 
+     pub fn resolve(self, accept: bool) {
+-        debug!("ResolvePending: {} {} {}", &self.hci, &self.remote_mac, accept);
++        info!("Pairing with {} on {}: accepted={}", &self.remote_mac, &self.hci, accept);
+ 
+         let mut responder = self.responder.lock().unwrap();
+         let Some(responder): Option<oneshot::Sender<bool>> = responder.take() else {
+@@ -104,7 +104,7 @@ impl BluezPinAgent {
+         get_prop("Alias").or_else(|| get_prop("Name"))
+     }
+ 
+-    fn spawn_trust_after_pairing(device: String) {
++    pub(crate) fn spawn_trust_after_pairing(device: String) {
+         // iOS can reject connections when busy, and without Trusted=true, BlueZ will permanently wipe link keys
+         // on such rejected connection
+         tokio::spawn(async move {
+@@ -206,7 +206,7 @@ impl BluezPinAgent {
+     }
+ 
+     fn begin_request_confirmation(&self, device: &str, passkey: u32) -> Result<oneshot::Receiver<bool>, MethodErr> {
+-        debug!("RequestConfirmation for device {}: {}", device, passkey);
++        info!("Pairing requested by {device}");
+         let (tx, rx) = oneshot::channel();
+ 
+         let remote = bluez_parse_path(device);
+@@ -228,11 +228,11 @@ impl BluezPinAgent {
+     }
+ 
+     fn request_authorization(&self, device: &str) {
+-        debug!("RequestAuthorization for device {}", device);
++        info!("Pairing authorized for {device}");
+     }
+ 
+     fn cancel(&self) {
+-        debug!("Cancel received");
++        info!("Pairing was cancelled by the phone or BlueZ");
+         let Some(req) = self.pending.get_pending() else {
+             return;
+         };
+diff --git a/bluetooth/catplay_iap2_bt/src/lib.rs b/bluetooth/catplay_iap2_bt/src/lib.rs
+index 92ce70f..f3f41f1 100644
+--- a/bluetooth/catplay_iap2_bt/src/lib.rs
++++ b/bluetooth/catplay_iap2_bt/src/lib.rs
+@@ -7,7 +7,7 @@ use catplay_iap2_client::{
+     CsmRemote, CsmSession, CsmSessionCallback,
+     tokio::{AsyncClient, AsyncClientStream},
+ };
+-use catplay_util::{EventReconciler, event_select, sleep};
++use catplay_util::{AbortOnDropHandle, EventReconciler, event_select, sleep, spawn};
+ use log::{error, info, warn};
+ use macaddr::MacAddr6;
+ 
+@@ -23,6 +23,13 @@ pub enum BluetoothError {
+ 
+ pub type BluetoothResult<T> = Result<T, BluetoothError>;
+ 
++impl BluetoothError {
++    /// See [BluezError::is_key_missing].
++    pub fn is_key_missing(&self) -> bool {
++        matches!(self, Self::Bluez(err) if err.is_key_missing())
++    }
++}
++
+ pub struct BluetoothManager {
+     hcihacks: bool,
+     carplay: bool,
+@@ -35,6 +42,7 @@ pub struct BluetoothManager {
+     csm: CsmSessionCallback,
+ 
+     last_connect: Arc<Mutex<Option<MacAddr6>>>,
++    pairing_window: Option<AbortOnDropHandle<()>>,
+ }
+ 
+ impl BluetoothManager {
+@@ -58,9 +66,12 @@ impl BluetoothManager {
+             bluez: None,
+             csm,
+             last_connect: Default::default(),
++            pairing_window: None,
+         }
+     }
+ 
++    const PAIRING_WINDOW: Duration = Duration::from_secs(5 * 60);
++
+     /// Sets Powered = true on Bluetooth adapter.
+     pub async fn start_power(adapter: &str, alias: &str) -> BluetoothResult<()> {
+         let bluez = BluezManager::new();
+@@ -69,6 +80,50 @@ impl BluetoothManager {
+         Ok(())
+     }
+ 
++    /// Lets a phone pair without a code, with or without a car. Once a phone is bonded, pairing stays open only for
++    /// [Self::PAIRING_WINDOW] after start or [Self::reopen_pairing], so that nobody nearby can join later.
++    pub async fn enable_pairing(&mut self) -> BluetoothResult<()> {
++        let Some(bluez) = self.bluez.as_mut() else {
++            return Ok(());
++        };
++        if !bluez.is_pin_agent_active() {
++            bluez.register_pin_agent().await?;
++        }
++        bluez.set_pairable(&self.adapter, true).await?;
++        bluez.set_discoverable(&self.adapter, true).await?;
++
++        if let Err(err) = bluez.watch_devices().await {
++            warn!("Failed to watch Bluetooth devices: {err}");
++        }
++        if let Err(err) = BluezManager::trust_bonded_devices().await {
++            warn!("Failed to trust bonded devices: {err}");
++        }
++
++        let adapter = self.adapter.clone();
++        self.pairing_window = Some(spawn(async move {
++            // Keeps running: the window may be opened again
++            loop {
++                sleep(Self::PAIRING_WINDOW).await;
++                if !BluezManager::bonded_devices()
++                    .await
++                    .is_ok_and(|bonded| !bonded.is_empty())
++                {
++                    continue;
++                }
++                if let Err(err) = BluezManager::new().set_pairable(&adapter, false).await {
++                    warn!("Failed to close the pairing window: {err}");
++                }
++            }
++        }));
++        Ok(())
++    }
++
++    /// For a phone that has forgotten us: our dead bond must not keep it out.
++    pub async fn reopen_pairing(adapter: &str) -> BluetoothResult<()> {
++        BluezManager::new().set_pairable(adapter, true).await?;
++        Ok(())
++    }
++
+     /// Invites trusted iPhone to connect to iAP2 profile.
+     pub async fn invite_iphone(adapter: &str, iphone_bt_mac: &MacAddr6) -> BluetoothResult<()> {
+         let bluez = BluezManager::new();
+@@ -78,6 +133,24 @@ impl BluetoothManager {
+         Ok(())
+     }
+ 
++    /// Re-assert Trusted on the peer before paging, preventing a BlueZ link-key wipe that
++    /// otherwise forces the user to "forget" the dongle and re-pair.
++    pub async fn set_peer_trusted(adapter: &str, iphone_bt_mac: &MacAddr6) -> BluetoothResult<()> {
++        let bluez = BluezManager::new();
++        bluez
++            .set_device_trusted(adapter, &iphone_bt_mac.to_string())
++            .await?;
++        Ok(())
++    }
++
++    /// Diagnostic: (Paired, Bonded, Trusted) of the peer device.
++    pub async fn peer_link_state(adapter: &str, iphone_bt_mac: &MacAddr6) -> (bool, bool, bool) {
++        let bluez = BluezManager::new();
++        bluez
++            .get_device_link_state(adapter, &iphone_bt_mac.to_string())
++            .await
++    }
++
+     /// Query local MAC address of Bluetooth device.
+     ///
+     /// Early in the boot process this function may fail, and can be externally retried again in intervals.
+diff --git a/c2a/catplay_c2a/Cargo.toml b/c2a/catplay_c2a/Cargo.toml
+index 5270b92..0dedb60 100644
+--- a/c2a/catplay_c2a/Cargo.toml
++++ b/c2a/catplay_c2a/Cargo.toml
+@@ -57,6 +57,7 @@ mimalloc = { version = "0.1.46", optional = true, default-features = false }
+ 
+ [dev-dependencies]
+ catplay_fb = { path = "../catplay_fb", features = ["export"] }
++catplay_tokio = { path = "../../async/catplay_tokio" }
+ insta = "1.44.3"
+ 
+ [target.'cfg(not(target_arch = "riscv32"))'.dependencies]
+diff --git a/c2a/catplay_c2a/src/main.rs b/c2a/catplay_c2a/src/main.rs
+index 83e9fea..6cefeee 100644
+--- a/c2a/catplay_c2a/src/main.rs
++++ b/c2a/catplay_c2a/src/main.rs
+@@ -2,8 +2,10 @@
+ 
+ use std::process::exit;
+ 
++use std::sync::Arc;
++
+ use catplay_c2a::Main;
+-use catplay_tracing::logger::{AsyncLogger, setup_prod_logger};
++use catplay_tracing::logger::{AsyncLogger, RotatingFileLogSink, setup_prod_logger};
+ use catplay_tracing::tracer::SessionTracer;
+ use log::{error, info, warn};
+ 
+@@ -44,9 +46,51 @@ async fn main() {
+     disable_jemalloc_thread_cache();
+ 
+     println!("Booting!!");
+-    setup_prod_logger();
++    // Keep the persisted log readable within the small persist partition: the per-packet
++    // traces are at debug, so default to info unless the environment says otherwise.
++    if std::env::var_os("RUST_LOG").is_none() {
++        // SAFETY: at the very top of main, before any logging thread is spawned.
++        unsafe { std::env::set_var("RUST_LOG", "info") };
++    }
++    // Write the log straight to flash so it survives the abrupt USB power-pull. Append across
++    // boots (powering up to read the log must not erase the trip) and cap the total at 5 x 64 KiB,
++    // because /persist also holds the pairing data. Fall back to stderr if it is not writable.
++    let persist_log = match RotatingFileLogSink::new("/persist/catplay_c2a.log", 64 * 1024, 4) {
++        Ok(sink) => {
++            let _ = AsyncLogger::init_from_env_with_sink(Arc::new(sink));
++            true
++        }
++        Err(e) => {
++            setup_prod_logger();
++            eprintln!("persist log sink unavailable: {e}");
++            false
++        }
++    };
+     AsyncLogger::set_async(true);
+     let b = AsyncLogger::create_barrier();
++
++    // Flush+fsync the persisted log every couple of seconds so a power cut loses at most ~2s.
++    std::thread::spawn(|| {
++        loop {
++            std::thread::sleep(std::time::Duration::from_secs(2));
++            AsyncLogger::flush();
++        }
++    });
++
++    // One-shot storage diagnostics so a single bench boot reveals how /persist is mounted
++    // (this is why the previous three car trips captured nothing).
++    info!("======== BOOT ========");
++    info!("DIAG persist_log_sink={persist_log}");
++    for p in ["/proc/mounts", "/proc/mtd"] {
++        match std::fs::read_to_string(p) {
++            Ok(s) => info!("DIAG {p}:\n{s}"),
++            Err(e) => warn!("DIAG {p}: {e}"),
++        }
++    }
++    match std::fs::metadata("/persist") {
++        Ok(m) => info!("DIAG /persist readonly={}", m.permissions().readonly()),
++        Err(e) => warn!("DIAG /persist: {e}"),
++    }
+     if std::env::var("CATPLAY_TRACING").as_deref() == Ok("1") {
+         warn!("Tracing is enabled (overhead)");
+         SessionTracer::enable_globally();
+diff --git a/c2a/catplay_c2a/src/prod_gadget.rs b/c2a/catplay_c2a/src/prod_gadget.rs
+index bdd3853..8c409f8 100644
+--- a/c2a/catplay_c2a/src/prod_gadget.rs
++++ b/c2a/catplay_c2a/src/prod_gadget.rs
+@@ -9,6 +9,7 @@ use catplay_carplay::{
+     carplay_tx::{AirPlayTransmitterImpl, AirPlayTransmitterSessionError, TeardownGuard},
+ };
+ use catplay_carplay_rx_gadget::{CarPlayWirelessGadget, CarPlayWirelessGadgetError, CarPlayWirelessGadgetState};
++use catplay_carplay_tx_gadget::NowPlayingShared;
+ use catplay_carplay_tx_gadget::client::{CarPlayUsbClientGadget, CarPlayUsbClientGadgetError, CarPlayUsbClientGadgetStatus};
+ use catplay_hap::HomekitStorageRef;
+ use catplay_iap2_usb::GadgetError;
+@@ -17,7 +18,7 @@ use catplay_util::{
+     AsyncShutdown, EventReconciler, EventSleeper, EventToken, Reconcilable, Reconciler, deadline_after, event_select, mpsc,
+ };
+ use log::{debug, error, info};
+-use tokio::sync::Mutex as TokioMutex;
++use tokio::sync::{Mutex as TokioMutex, watch};
+ 
+ use crate::proxy_rpc::{CarManager, CarPlayRxSession, TxAdapter, TxAdapterOp};
+ 
+@@ -53,6 +54,10 @@ pub struct ProdGadget {
+ 
+     last_tx: Arc<Mutex<Option<ProdGadgetSession>>>,
+     burst_wakeups: bool,
++
++    /// Shared now-playing state: the RX (iPhone-facing) session publishes merged track
++    /// metadata and cover art here; each TX (car-facing) session subscribes and relays it.
++    np_tx: watch::Sender<NowPlayingShared>,
+ }
+ 
+ #[derive(Clone, PartialEq, Debug, thiserror::Error)]
+@@ -112,6 +117,7 @@ impl ProdGadget {
+                 pending_transmitter: Default::default(),
+                 last_tx: Default::default(),
+                 burst_wakeups: false,
++                np_tx: watch::channel(NowPlayingShared::default()).0,
+             },
+             Ok(ProdGadgetState::Initial),
+         )
+@@ -219,6 +225,9 @@ impl Reconcilable for ProdGadget {
+                 Some(&self.cfg.bt_cache_file),
+                 {
+                     let car = self.last_tx.clone();
++                    let mfi = self.cfg.mfi.clone();
++                    let ssid = self.cfg.ssid.clone();
++                    let np_tx = self.np_tx.clone();
+ 
+                     move || {
+                         let Some(car) = car.lock().unwrap().clone() else {
+@@ -226,7 +235,7 @@ impl Reconcilable for ProdGadget {
+                         };
+ 
+                         let sess = TxAdapter::new(car.proxy_tx.clone());
+-                        CarPlayRxSession::new(sess)
++                        CarPlayRxSession::new(sess, mfi.clone(), ssid.clone(), np_tx.clone())
+                     }
+                 },
+             ));
+@@ -239,6 +248,7 @@ impl Reconcilable for ProdGadget {
+                 self.cfg.udc_tx.as_deref(),
+                 self.cfg.homekit_tx.clone(),
+                 false,
++                self.np_tx.subscribe(),
+             )
+             .map_err(|err| LocalError::FailedToSetupUsbClient(err))?;
+             self.tx.replace(gadget);
+diff --git a/c2a/catplay_c2a/src/proxy_rpc/car_manager.rs b/c2a/catplay_c2a/src/proxy_rpc/car_manager.rs
+index 491c35d..7938421 100644
+--- a/c2a/catplay_c2a/src/proxy_rpc/car_manager.rs
++++ b/c2a/catplay_c2a/src/proxy_rpc/car_manager.rs
+@@ -49,7 +49,10 @@ pub struct CarManager {
+     alt_screen: AltScreenManager,
+ 
+     modes: ModesArbiter,
+-    initial_screen_steal_attempted: bool,
++    initial_screen_steal_done: bool,
++    splash_refused_announced: bool,
++    started_at: Instant,
++    splash_retry: Option<LazyAsync<()>>,
+     night_mode: bool,
+ 
+     tx_current: Option<LazyAsync<RtspResult<()>>>,
+@@ -112,7 +115,10 @@ impl CarManager {
+             tx_queue: Default::default(),
+             night_mode: *info.night_mode.clone().unwrap_or_default(),
+             modes: ModesArbiter::new(&info.modes),
+-            initial_screen_steal_attempted: false,
++            initial_screen_steal_done: false,
++            splash_refused_announced: false,
++            started_at: Instant::now(),
++            splash_retry: None,
+             error: None,
+             pending_screen_setup: Default::default(),
+             car_state: car,
+@@ -179,6 +185,7 @@ impl CarManager {
+             self.alt_screen,
+             self.proxy_rx,
+             self.pending_screen_setup,
++            self.splash_retry,
+             filling_slot(&mut self.cmd_next, tx.pop_command()),
+             filling_slot_value(&mut self.tx_closed, tx.closed()),
+             self.iphone_peer
+@@ -222,10 +229,13 @@ impl CarManager {
+         }
+ 
+         if let Some(os) = self.pending_screen_setup.as_mut()
+-            && let Some(Ok(screen)) = os.take()
++            && let Some(result) = os.take()
+         {
+             self.pending_screen_setup.take();
+-            self.overlay.set_car_peer(screen);
++            match result {
++                Ok(screen) => self.overlay.set_car_peer(screen),
++                Err(_) => self.on_splash_setup_failed(),
++            }
+         }
+ 
+         if let Some(peer) = self.iphone_peer.as_mut()
+@@ -260,12 +270,7 @@ impl CarManager {
+ 
+         self.flush_modes();
+ 
+-        // Don't attempt to forcefully steal Screen if we have a peer and arbitration is active as that will be glitchy
+-        if self.iphone_peer.is_none() && !self.initial_screen_steal_attempted {
+-            self.initial_screen_steal_attempted = true;
+-            self.modes
+-                .try_steal_screen(ResourceTransferPriority::NiceToHave);
+-        }
++        self.steal_screen_for_splash();
+         self.flush_modes();
+ 
+         self.overlay.reconcile().await;
+@@ -277,6 +282,60 @@ impl CarManager {
+         Ok(())
+     }
+ 
++    const SPLASH_RETRY_FOR: Duration = Duration::from_secs(5 * 60);
++
++    /// Takes the screen once per session for the splash.
++    fn steal_screen_for_splash(&mut self) {
++        // Don't attempt to forcefully steal Screen if we have a peer and arbitration is active as that will be glitchy
++        if self.iphone_peer.is_some() || self.initial_screen_steal_done {
++            return;
++        }
++        if self.splash_refused_announced && self.started_at.elapsed() > Self::SPLASH_RETRY_FOR {
++            return;
++        }
++        if let Some(retry) = self.splash_retry.as_ref() {
++            if !retry.is_ready() {
++                return;
++            }
++            self.splash_retry = None;
++        }
++
++        // The user plugged us in to see CarPlay. Some cars (Peugeot NAC) hand the screen over to user actions only;
++        // asking for less left them black.
++        self.modes
++            .try_steal_screen(ResourceTransferPriority::UserInitiated);
++
++        if self.modes.has_screen() {
++            self.initial_screen_steal_done = true;
++        } else if !self.splash_refused_announced {
++            // NAC holds its own screen changes, requestUI included, until it has seen two modesChanged
++            self.splash_refused_announced = true;
++            self.modes.mark_dirty();
++        }
++    }
++
++    /// The splash is optional: give the screen back and try again a bit later instead of ending the session.
++    /// A head unit may need minutes to boot; past the limit only its CarPlay button (requestUI) brings the screen, so
++    /// that the splash does not pop up in the middle of a drive.
++    fn on_splash_setup_failed(&mut self) {
++        const RETRY_DELAY: Duration = Duration::from_secs(2);
++
++        if self.iphone_peer.is_some() {
++            self.sanity_error(CarManagerError::CarFailedScreenSetup(RtspError::Closed));
++            return;
++        }
++
++        if !self.modes.has_screen() {
++            // The car took the screen for itself meanwhile
++            return;
++        }
++        self.modes.release_screen();
++        if self.started_at.elapsed() < Self::SPLASH_RETRY_FOR {
++            self.initial_screen_steal_done = false;
++            self.splash_retry = Some(LazyAsync::new(|| sleep(RETRY_DELAY)));
++        }
++    }
++
+     pub fn flush_modes(&mut self) {
+         // This enforces very important ordering
+         // iPhone takes screen: modesChanged, SETUP
+@@ -307,7 +366,14 @@ impl CarManager {
+                     tx.assert_modes(modes).await?;
+ 
+                     warn!("Screen SETUP start");
+-                    let screen = tx.setup_screen(Duration::from_millis(25)).await?;
++                    let screen = match tx.setup_screen(Duration::from_millis(25)).await {
++                        Ok(screen) => screen,
++                        Err(err) => {
++                            // Dropping `otx` reports the failure, which is fatal only with an iPhone connected
++                            error!("Car failed screen SETUP: {err}");
++                            return Ok(());
++                        }
++                    };
+                     warn!("Screen SETUP end");
+                     otx.send(screen).map_err(|_| RtspError::Closed)
+                 }
+@@ -573,7 +639,7 @@ impl CarManager {
+             );
+         } else {
+             if command.get_type() != CommandType::ModesChanged {
+-                warn!("Ignored iPhone command type {}", command.get_type());
++                debug!("Ignored iPhone command type {}", command.get_type());
+             }
+ 
+             let _ = response.send(RtspResponse::new(None, HttpStatus::Ok));
+@@ -650,7 +716,7 @@ impl CarManager {
+ 
+         match proxy {
+             ProxyType::None => {
+-                info!("Ignored car command type {cmd_type}");
++                debug!("Ignored car command type {cmd_type}");
+                 cmd.respond_ok();
+             }
+             ProxyType::Proxy | ProxyType::ProxyFastAck => {
+diff --git a/c2a/catplay_c2a/src/proxy_rpc/modes_arbiter.rs b/c2a/catplay_c2a/src/proxy_rpc/modes_arbiter.rs
+index c3f3abd..1613f9c 100644
+--- a/c2a/catplay_c2a/src/proxy_rpc/modes_arbiter.rs
++++ b/c2a/catplay_c2a/src/proxy_rpc/modes_arbiter.rs
+@@ -151,6 +151,16 @@ impl ModesArbiter {
+         }*/
+     }
+ 
++    /// Gives the screen back to the car, which keeps it for user actions.
++    pub fn release_screen(&mut self) {
++        self.modes.screen = ResourceManager::new(
++            ResourceState::AccessoryHas,
++            ResourceConstraint::UserInitiated,
++            ResourceConstraint::Anytime,
++        );
++        self.modes_dirty = true;
++    }
++
+     pub fn has_screen(&self) -> bool {
+         self.modes.screen.entity() == EntityEnum::Controller
+     }
+diff --git a/c2a/catplay_c2a/src/proxy_rpc/overlay_default.rs b/c2a/catplay_c2a/src/proxy_rpc/overlay_default.rs
+index 5972f61..e9d68f2 100644
+--- a/c2a/catplay_c2a/src/proxy_rpc/overlay_default.rs
++++ b/c2a/catplay_c2a/src/proxy_rpc/overlay_default.rs
+@@ -2,88 +2,26 @@ use crate::{
+     proxy_rpc::{OverlayPeerState, OverlayPolicy},
+     ui::UiState,
+ };
+-use catplay_bt::BluezManager;
+-use catplay_util::{EventReconciler, EventSleeper, EventToken, LazyAsync};
+-use log::{debug, warn};
+-use std::time::Duration;
++use catplay_util::{EventReconciler, EventSleeper, EventToken};
+ 
+ pub struct OverlayPolicyDefault {
+-    bluez: LazyAsync<BluezManager>,
+     peer: OverlayPeerState,
+-    overlay: Option<UiState>,
+ }
+ 
+ impl OverlayPolicyDefault {
+     pub fn new() -> Self {
+         Self {
+-            bluez: LazyAsync::new(Self::start_pin_agent),
+             peer: OverlayPeerState::Unconnected,
+-            overlay: None,
+-        }
+-    }
+-    async fn start_pin_agent() -> BluezManager {
+-        loop {
+-            let mut mgr = BluezManager::new();
+-            match mgr.register_pin_agent().await {
+-                Ok(()) => {
+-                    if let Err(err) = mgr.set_discoverable("hci0", true).await {
+-                        warn!("Failed to set BlueZ adapter discoverable: {err}");
+-                        tokio::time::sleep(Duration::from_secs(1)).await;
+-                        continue;
+-                    }
+-                    if let Err(err) = mgr.set_pairable("hci0", true).await {
+-                        warn!("Failed to set BlueZ adapter pairable: {err}");
+-                        tokio::time::sleep(Duration::from_secs(1)).await;
+-                        continue;
+-                    }
+-                    return mgr;
+-                }
+-                Err(err) => {
+-                    debug!("BlueZ agent not available: {err}");
+-                    tokio::time::sleep(Duration::from_secs(1)).await;
+-                }
+-            }
+         }
+     }
+ }
+ 
+ impl OverlayPolicy for OverlayPolicyDefault {
+     fn overlay(&mut self) -> Option<UiState> {
+-        if self.peer != OverlayPeerState::Unconnected {
+-            return None;
+-        }
+-
+-        if let Some(req) = self
+-            .bluez
+-            .as_ref()
+-            .as_ref()
+-            .and_then(|bluez| bluez.get_pairing_request())
+-        {
+-            return Some(UiState::Pairing {
+-                device: req.remote_name.unwrap_or("unknown".into()),
+-                pin: format!("{}", req.passkey),
+-            });
+-        }
+-
+-        // return Some(UiState::Connecting {
+-        //     device: "iPhone".into(),
+-        //     ticks: 10,
+-        // });
+-
+-        Some(UiState::WaitingForConnection)
++        (self.peer == OverlayPeerState::Unconnected).then_some(UiState::WaitingForConnection)
+     }
+ 
+     fn on_hid_interact(&mut self) -> bool {
+-        if let Some(req) = self
+-            .bluez
+-            .as_ref()
+-            .as_ref()
+-            .and_then(|bluez| bluez.get_pairing_request())
+-        {
+-            req.accept();
+-            return false;
+-        }
+-
+         true
+     }
+ 
+@@ -96,13 +34,12 @@ impl EventReconciler for OverlayPolicyDefault {
+     type Error = ();
+ 
+     async fn reconcile(&mut self) -> Result<(), Self::Error> {
+-        self.overlay = self.overlay();
+         Ok(())
+     }
+ }
+ 
+ impl EventSleeper for OverlayPolicyDefault {
+     async fn sleep(&mut self) -> Option<EventToken> {
+-        self.bluez.sleep().await
++        None
+     }
+ }
+diff --git a/c2a/catplay_c2a/src/proxy_rpc/rx_bridge.rs b/c2a/catplay_c2a/src/proxy_rpc/rx_bridge.rs
+index 5f91163..10db20b 100644
+--- a/c2a/catplay_c2a/src/proxy_rpc/rx_bridge.rs
++++ b/c2a/catplay_c2a/src/proxy_rpc/rx_bridge.rs
+@@ -9,8 +9,14 @@ use catplay_carplay::{
+     rtsp_frame::{RtspError, RtspResponse, RtspResult},
+     screen::rx::ScreenReceiverSinkBox,
+ };
++use catplay_carplay_rx_gadget::{CarPlayServerSession, CarPlayServerSessionEventTx, CarPlaySessionIdentity};
++use catplay_carplay_tx_gadget::NowPlayingShared;
+ use catplay_iap2_client::CsmSessionBox;
++use catplay_mfi::MfiDeficeRef;
++use log::info;
+ use catplay_util::{AsyncShutdown, EventReconciler, EventSleeper};
++use futures::StreamExt;
++use tokio::sync::watch;
+ 
+ use crate::proxy_rpc::tx_adapter::TxAdapter;
+ 
+@@ -18,14 +24,30 @@ pub struct CarPlayRxSession {
+     tx: Option<TxAdapter>,
+     handle: Option<AirPlayReceiverHandleRef>,
+     reject: bool,
++    /// MFi chip handle used to answer the iPhone's iAP2 authentication challenge; when
++    /// absent we do not open the iAP2 control channel (auth would fail anyway).
++    mfi: Option<MfiDeficeRef>,
++    /// Our wireless AP SSID, used only to declare the wireless-CarPlay transport in the
++    /// accessory identification so the iPhone will send now-playing over this link.
++    ssid: String,
++    /// Publishes merged now-playing snapshots / cover art to the car-facing TX session.
++    np_tx: Option<watch::Sender<NowPlayingShared>>,
+ }
+ 
+ impl CarPlayRxSession {
+-    pub fn new(tx: TxAdapter) -> Self {
++    pub fn new(
++        tx: TxAdapter,
++        mfi: Option<MfiDeficeRef>,
++        ssid: String,
++        np_tx: watch::Sender<NowPlayingShared>,
++    ) -> Self {
+         Self {
+             tx: Some(tx),
+             handle: None,
+             reject: false,
++            mfi,
++            ssid,
++            np_tx: Some(np_tx),
+         }
+     }
+ 
+@@ -34,6 +56,9 @@ impl CarPlayRxSession {
+             tx: None,
+             handle: None,
+             reject: true,
++            mfi: None,
++            ssid: String::new(),
++            np_tx: None,
+         }
+     }
+ 
+@@ -91,7 +116,49 @@ impl AirPlayReceiverSink for CarPlayRxSession {
+     }
+ 
+     async fn open_iap2(&mut self) -> Option<CsmSessionBox> {
+-        None
++        if self.reject {
++            return None;
++        }
++        // Only open the iAP2 control channel when we can authenticate with the MFi chip;
++        // without it the iPhone rejects auth and sends no now-playing updates anyway.
++        let mfi = self.mfi.clone()?;
++        let np_tx = self.np_tx.clone();
++
++        // Accessory identity for the iAP2-over-AirPlay session: wireless transport (so the
++        // iPhone offers now-playing over this link, not USB/power), now-playing subscribed.
++        let identity = CarPlaySessionIdentity {
++            is_usb_transport: false,
++            wants_now_playing: true,
++            wifi_ssid: Some(self.ssid.clone()),
++            ..CarPlaySessionIdentity::default()
++        };
++
++        let (session, _events_tx0, mut events_rx1) = CarPlayServerSession::new(Some(mfi), identity);
++
++        // Forward merged now-playing snapshots and cover art from the iPhone-facing session
++        // to the car-facing TX session through the shared watch channel.
++        if let Some(np_tx) = np_tx {
++            let mut np_session = 0;
++            np_tx.send_modify(|state| np_session = state.start_session());
++            tokio::spawn(async move {
++                while let Some(ev) = events_rx1.next().await {
++                    match ev {
++                        CarPlayServerSessionEventTx::NowPlayingMerged(update) => {
++                            np_tx.send_modify(|state| state.set_update(np_session, update));
++                        }
++                        CarPlayServerSessionEventTx::CoverArt(jpeg) => {
++                            np_tx.send_modify(|state| state.set_cover(np_session, jpeg));
++                        }
++                        CarPlayServerSessionEventTx::CoverArtFailure => {
++                            np_tx.send_modify(|state| state.set_cover(np_session, Vec::new()));
++                        }
++                        _ => {}
++                    }
++                }
++            });
++        }
++
++        Some(Box::new(session))
+     }
+ 
+     async fn on_info(&mut self, info: &mut InfoMessageResponse) {
+diff --git a/c2a/catplay_c2a/tests/welcome_screen.rs b/c2a/catplay_c2a/tests/welcome_screen.rs
+new file mode 100755
+index 0000000..3bfe748
+--- /dev/null
++++ b/c2a/catplay_c2a/tests/welcome_screen.rs
+@@ -0,0 +1,189 @@
++//! The splash screen has to reach a car that keeps its own screen until the user acts.
++
++use std::{
++    net::{Ipv4Addr, SocketAddrV4},
++    sync::{
++        Arc,
++        atomic::{AtomicUsize, Ordering},
++    },
++    time::Duration,
++};
++
++use async_trait::async_trait;
++use catplay_c2a::proxy_rpc::CarManager;
++use catplay_carplay::{
++    carplay_rx::{
++        AirPlayReceiverProfile, AirPlayReceiverSink,
++        sink::{AirPlayReceiver, AirPlayServerShared},
++    },
++    carplay_tx::{AirPlayTransmitterBootstrap, AirPlayTransmitterProxy, TeardownGuard},
++    modes::{ChangeModes, Resource, ResourceConstraint, ResourceID, ResourceTransferPriority},
++    msg::{Command, Display, InfoMessageResponse},
++    rtsp_frame::{HttpStatus, RtspError, RtspResponse, RtspResult},
++    rtsp_session::RtspReceiver,
++    screen::rx::{ScreenReceiverSink, ScreenReceiverSinkBox},
++    video::{AvccConfigExtended, EncodedVideoFrame},
++};
++use catplay_hap::HomekitStorageFile;
++use catplay_tokio::TcpHelper;
++use catplay_util::{AsyncShutdown, EventReconciler, EventSleeper, mpsc};
++use macaddr::MacAddr6;
++
++struct CarScreen(Arc<AtomicUsize>);
++
++#[async_trait]
++impl ScreenReceiverSink for CarScreen {
++    async fn init(&mut self) -> RtspResult<()> {
++        Ok(())
++    }
++
++    async fn process_frame(&mut self, _frame: EncodedVideoFrame) -> RtspResult<()> {
++        self.0.fetch_add(1, Ordering::SeqCst);
++        Ok(())
++    }
++
++    async fn set_avcc_config(&mut self, _config: AvccConfigExtended) -> RtspResult<()> {
++        Ok(())
++    }
++}
++impl AsyncShutdown for CarScreen {}
++
++struct Car {
++    screen_constraint: ResourceConstraint,
++    frames: Arc<AtomicUsize>,
++    /// modesChanged received so far
++    modes: Arc<AtomicUsize>,
++    /// how many screen SETUPs to refuse first
++    refuse: Arc<AtomicUsize>,
++}
++
++#[async_trait]
++impl AirPlayReceiverSink for Car {
++    async fn on_info(&mut self, info: &mut InfoMessageResponse) {
++        info.displays.push(Display {
++            width_pixels: 1920,
++            height_pixels: 720,
++            max_fps: Some(25),
++            ..Display::default()
++        });
++        // The modes a Peugeot 508 (NAC) reports in /info
++        info.modes = ChangeModes {
++            app_states: vec![],
++            resources: vec![
++                Resource::take(
++                    ResourceID::MainScreen,
++                    ResourceTransferPriority::UserInitiated,
++                    self.screen_constraint,
++                    ResourceConstraint::Anytime,
++                ),
++                Resource::take(
++                    ResourceID::MainAudio,
++                    ResourceTransferPriority::NiceToHave,
++                    ResourceConstraint::Anytime,
++                    ResourceConstraint::Anytime,
++                ),
++            ],
++            reason_str: "".into(),
++            initial_permanent_entity: vec![],
++        };
++    }
++
++    async fn on_command_raw(&mut self, command: &Command) -> RtspResult<RtspResponse> {
++        if matches!(command, Command::ModesChanged(_)) {
++            self.modes.fetch_add(1, Ordering::SeqCst);
++        }
++        Ok(RtspResponse::new(None, HttpStatus::Ok))
++    }
++
++    async fn open_screen(&mut self, _latency: Duration) -> RtspResult<ScreenReceiverSinkBox> {
++        if self.refuse.load(Ordering::SeqCst) > 0 {
++            self.refuse.fetch_sub(1, Ordering::SeqCst);
++            return Err(RtspError::NotSupported);
++        }
++        Ok(Box::new(CarScreen(self.frames.clone())))
++    }
++}
++impl AsyncShutdown for Car {}
++impl EventSleeper for Car {}
++impl EventReconciler for Car {
++    type Error = RtspError;
++}
++
++/// (splash frames, modesChanged) that reached the car within a few seconds, with no iPhone around.
++async fn splash(screen_constraint: ResourceConstraint, refuse: usize) -> (usize, usize) {
++    let frames = Arc::new(AtomicUsize::new(0));
++    let modes = Arc::new(AtomicUsize::new(0));
++    let receiver = AirPlayReceiver::new(
++        "fake_iface",
++        MacAddr6::default(),
++        HomekitStorageFile::memory(),
++        None,
++        AirPlayServerShared::new(),
++        Box::new(Car {
++            screen_constraint,
++            frames: frames.clone(),
++            modes: modes.clone(),
++            refuse: Arc::new(AtomicUsize::new(refuse)),
++        }),
++        AirPlayReceiverProfile::CarPlay,
++    );
++    let (_rx, addr) = TcpHelper::accept_timeout(
++        SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
++        Duration::ZERO,
++        RtspReceiver::new(receiver),
++    )
++    .unwrap();
++
++    let car = AirPlayTransmitterProxy::connect(AirPlayTransmitterBootstrap {
++        homekit: HomekitStorageFile::memory(),
++        peer_ip: addr,
++        controller_features: vec![],
++        remote_homekit_id: None,
++    })
++    .await
++    .unwrap();
++
++    let (_proxy_tx, proxy_rx) = mpsc::unbounded();
++    CarManager::new(TeardownGuard::new(car, || {}), proxy_rx, None)
++        .await
++        .unwrap()
++        .background();
++
++    for _ in 0..(100 + refuse * 25) {
++        if frames.load(Ordering::SeqCst) >= 3 {
++            break;
++        }
++        tokio::time::sleep(Duration::from_millis(100)).await;
++    }
++    (frames.load(Ordering::SeqCst), modes.load(Ordering::SeqCst))
++}
++
++async fn splash_frames(screen_constraint: ResourceConstraint) -> usize {
++    splash(screen_constraint, 0).await.0
++}
++
++#[tokio::test]
++async fn refused_screen_setup_is_retried_in_the_same_session() {
++    // more refusals than a slow head unit's first few seconds
++    assert!(splash(ResourceConstraint::UserInitiated, 7).await.0 >= 3);
++}
++
++#[tokio::test]
++async fn car_that_keeps_its_screen_still_gets_the_second_modes_changed() {
++    assert_eq!(splash(ResourceConstraint::Never, 0).await, (0, 2));
++}
++
++#[tokio::test]
++async fn splash_reaches_a_car_that_gives_its_screen_away_freely() {
++    assert!(splash_frames(ResourceConstraint::Anytime).await >= 3);
++}
++
++#[tokio::test]
++async fn splash_reaches_a_car_that_gives_its_screen_away_to_the_user_only() {
++    assert!(splash_frames(ResourceConstraint::UserInitiated).await >= 3);
++}
++
++#[tokio::test]
++async fn splash_is_not_forced_on_a_car_that_never_gives_its_screen_away() {
++    assert_eq!(splash_frames(ResourceConstraint::Never).await, 0);
++}
+diff --git a/carplay/catplay_carplay/src/carplay_rx/sink/receiver.rs b/carplay/catplay_carplay/src/carplay_rx/sink/receiver.rs
+index 97a52b4..b3926a3 100644
+--- a/carplay/catplay_carplay/src/carplay_rx/sink/receiver.rs
++++ b/carplay/catplay_carplay/src/carplay_rx/sink/receiver.rs
+@@ -969,7 +969,7 @@ impl AirPlayReceiver {
+                 Ok(())
+             }
+             Ok(v) => {
+-                warn!("Received command: {v:?}");
++                debug!("Received command: {v:?}");
+                 let next = self.handle_command(v).await?;
+                 *resp = next;
+                 resp.cseq = req.cseq; // User does not have to know the correct CSeq so we have to correct it
+diff --git a/carplay/catplay_carplay/src/events/events_client.rs b/carplay/catplay_carplay/src/events/events_client.rs
+index 75defde..343c207 100644
+--- a/carplay/catplay_carplay/src/events/events_client.rs
++++ b/carplay/catplay_carplay/src/events/events_client.rs
+@@ -4,7 +4,7 @@ use async_trait::async_trait;
+ use catplay_plist::CachingSerializer;
+ use catplay_tokio::{CItem, TcpSession, TcpSink};
+ use catplay_util::{AsyncShutdown, EventSleeper};
+-use log::warn;
++use log::{trace};
+ 
+ use crate::{
+     cipher::AirPlayCipherSaltType,
+@@ -90,7 +90,7 @@ impl TcpSession for EventsClient {
+     async fn on_msg(&mut self, _sink: &mut dyn TcpSink<Self>, msgs: CItem<Self::Codec>) -> RtspResult<()> {
+         for msg in msgs {
+             if let RtspFrame::Response(resp) = msg {
+-                warn!("Event socket: <- {resp}");
++                trace!("Event socket: <- {resp}");
+                 self.rtsp_drain.feed(resp);
+             }
+         }
+@@ -99,7 +99,7 @@ impl TcpSession for EventsClient {
+ 
+     async fn reconcile(&mut self, _sink: &mut dyn TcpSink<Self>) -> RtspResult<()> {
+         for req in self.rtsp_drain.drain() {
+-            warn!("Event socket: -> {}", &req);
++            trace!("Event socket: -> {}", &req);
+             _sink.write(vec![req.into()])?;
+         }
+ 
+diff --git a/carplay/catplay_carplay/src/events/events_server.rs b/carplay/catplay_carplay/src/events/events_server.rs
+index 5e43adb..99a545b 100644
+--- a/carplay/catplay_carplay/src/events/events_server.rs
++++ b/carplay/catplay_carplay/src/events/events_server.rs
+@@ -10,7 +10,7 @@ use catplay_plist::CachingSerializer;
+ use catplay_tokio::{CItem, TcpSession, TcpSink};
+ use catplay_util::{AsyncShutdown, EventSleeper, EventToken};
+ use futures::{StreamExt, future::BoxFuture, stream::FuturesUnordered};
+-use log::{debug, warn};
++use log::{debug, trace, warn};
+ 
+ use crate::{
+     cipher::AirPlayCipherSaltType,
+@@ -119,7 +119,7 @@ impl<T: EventServerCallback> EventsServer<T> {
+ 
+     pub fn drain_next_response(&mut self, sink: &mut dyn TcpSink<Self>) -> RtspResult<()> {
+         if let Some(resp) = self.next_response.take() {
+-            warn!("Writing response -> {resp}");
++            trace!("Writing response -> {resp}");
+             sink.write(vec![resp.into()])?;
+         }
+ 
+@@ -156,7 +156,7 @@ impl<T: EventServerCallback> TcpSession for EventsServer<T> {
+                 return Err(RtspError::ProtocolViolationGeneric);
+             };
+ 
+-            warn!("Received event frame <- {request}");
++            trace!("Received event frame <- {request}");
+ 
+             let id = self.next_id;
+             self.next_id += 1;
+diff --git a/carplay/catplay_carplay/src/msg/info.rs b/carplay/catplay_carplay/src/msg/info.rs
+index 7f2009b..173cb5a 100644
+--- a/carplay/catplay_carplay/src/msg/info.rs
++++ b/carplay/catplay_carplay/src/msg/info.rs
+@@ -160,6 +160,8 @@ plist_struct! {
+         /// Set when the display has more than one view area to switch between.
+         pub view_area_transition_control: Option<FlexBool>,
+         pub corner_masks: Option<FlexBool>,
++        /// A secondary display has a day/night state of its own.
++        pub night_mode: Option<FlexBool>,
+     }
+ }
+ 
+diff --git a/carplay/catplay_carplay/src/rtsp_session/rtsp_receiver.rs b/carplay/catplay_carplay/src/rtsp_session/rtsp_receiver.rs
+index c915755..e6e7286 100644
+--- a/carplay/catplay_carplay/src/rtsp_session/rtsp_receiver.rs
++++ b/carplay/catplay_carplay/src/rtsp_session/rtsp_receiver.rs
+@@ -8,7 +8,7 @@ use bytes::BytesMut;
+ use catplay_tokio::{CItem, TcpSession, TcpSink};
+ use catplay_tracing::{strace, tracer::SessionTracer};
+ use catplay_util::{AsyncShutdown, EventReconciler, EventSink, EventSleeper, EventToken};
+-use log::{debug, warn};
++use log::{Level, debug, trace, warn, log};
+ 
+ use crate::{
+     cipher::AirPlayCipherSaltType,
+@@ -149,7 +149,7 @@ impl<T: RtspReceiverCallback> TcpSession for RtspReceiver<T> {
+ 
+             let start = Instant::now();
+ 
+-            warn!("Received request: \n{req}");
++            trace!("Received request: \n{req}");
+ 
+             #[cfg(feature = "tracing")]
+             if let Some(tracer) = self.tracer.as_ref() {
+@@ -189,11 +189,13 @@ impl<T: RtspReceiverCallback> TcpSession for RtspReceiver<T> {
+             let resp_to_send = match resp.response {
+                 None => response,
+                 Some(Ok(resp)) => {
+-                    warn!("Returning generated response in {took:?} to {req}\n\n{resp}");
++                    trace!("Returning generated response in {took:?} to {req}\n\n{resp}");
+                     resp
+                 }
+                 Some(Err(err)) => {
+-                    warn!("Returning {} in {took:?} because of {err} in response to {req}", err.to_code());
++                    let code = err.to_code();
++                    let level = if code == HttpStatus::Ok { Level::Trace } else { Level::Warn };
++                    log!(level, "Returning {code} in {took:?} because of {err} in response to {req}");
+                     RtspResponse::new(Some(cseq), err.to_code())
+                 }
+             };
+@@ -204,7 +206,7 @@ impl<T: RtspReceiverCallback> TcpSession for RtspReceiver<T> {
+                 strace!(tracer, "Sending response: \n{}", resp_for_trace);
+             }
+ 
+-            warn!("Sending response: \n{resp_to_send}");
++            trace!("Sending response: \n{resp_to_send}");
+ 
+             sink.write(vec![resp_to_send.into()])?;
+ 
+diff --git a/carplay/catplay_carplay/src/rtsp_session/rtsp_transmitter.rs b/carplay/catplay_carplay/src/rtsp_session/rtsp_transmitter.rs
+index bb5a5c2..82bdb79 100644
+--- a/carplay/catplay_carplay/src/rtsp_session/rtsp_transmitter.rs
++++ b/carplay/catplay_carplay/src/rtsp_session/rtsp_transmitter.rs
+@@ -7,7 +7,7 @@ use async_trait::async_trait;
+ use catplay_tokio::{CItem, TcpSession, TcpSink};
+ use catplay_tracing::{strace, tracer::SessionTracer};
+ use catplay_util::{AsyncShutdown, EventReconciler, EventSink, EventSleeper, EventToken, event_select, notify::Notify};
+-use log::{debug, warn};
++use log::{debug, trace, warn};
+ 
+ use crate::{
+     cipher::AirPlayCipherSaltType,
+@@ -148,7 +148,7 @@ impl<T: RtspTransmitterCallback> TcpSession for RtspTransmitter<T> {
+                 strace!(tracer, "Sending request: \n{}", req_for_trace);
+             }
+ 
+-            warn!("Sending request: \n{req}");
++            trace!("Sending request: \n{req}");
+         }
+ 
+         sink.write(out)?;
+@@ -181,7 +181,7 @@ impl<T: RtspTransmitterCallback> TcpSession for RtspTransmitter<T> {
+                 strace!(tracer, "Received response: \n{}", resp_for_trace);
+             }
+ 
+-            warn!("Received response: \n{resp}");
++            trace!("Received response: \n{resp}");
+ 
+             self.rtsp_drain.feed(resp);
+         }
+diff --git a/carplay/catplay_carplay/src/screen/rx/screen_rx_session.rs b/carplay/catplay_carplay/src/screen/rx/screen_rx_session.rs
+index f9e1815..437050c 100644
+--- a/carplay/catplay_carplay/src/screen/rx/screen_rx_session.rs
++++ b/carplay/catplay_carplay/src/screen/rx/screen_rx_session.rs
+@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
+ use async_trait::async_trait;
+ use catplay_tokio::{CItem, TcpSession, TcpSink};
+ use catplay_util::{AsyncShutdown, EventSleeper};
+-use log::{debug, trace, warn};
++use log::{debug, info, trace, warn};
+ 
+ use crate::{
+     cipher::AirPlayStreamEncryption,
+@@ -26,6 +26,48 @@ pub struct ScreenReceiverSession {
+     negative_ahead_frames: u32,
+     late_frames: u32,
+     display_delta_ms: i64,
++    stats: VideoStats,
++}
++
++/// What the iPhone sends, to compare the picture quality of different connections.
++#[derive(Default)]
++struct VideoStats {
++    since: Option<Instant>,
++    frames: u32,
++    keyframes: u32,
++    bytes: u64,
++    largest: usize,
++}
++
++impl VideoStats {
++    const PERIOD: Duration = Duration::from_secs(20);
++
++    fn on_frame(&mut self, now: Instant, bytes: usize, keyframe: bool, config: &AvccConfigExtended, late: u32) {
++        let since = *self.since.get_or_insert(now);
++        self.frames += 1;
++        self.keyframes += u32::from(keyframe);
++        self.bytes += bytes as u64;
++        self.largest = self.largest.max(bytes);
++
++        let elapsed = now.saturating_duration_since(since);
++        if elapsed >= Self::PERIOD {
++            let secs = elapsed.as_secs_f32();
++            info!(
++                "Video {}x{}: {:.1} fps, {:.0} kbit/s, frame avg {} max {} bytes, {} keyframes, {late} late",
++                config.width,
++                config.height,
++                self.frames as f32 / secs,
++                self.bytes as f32 * 8.0 / 1000.0 / secs,
++                self.bytes / u64::from(self.frames),
++                self.largest,
++                self.keyframes,
++            );
++            *self = Self {
++                since: Some(now),
++                ..Self::default()
++            };
++        }
++    }
+ }
+ 
+ impl ScreenReceiverSession {
+@@ -48,6 +90,7 @@ impl ScreenReceiverSession {
+             negative_ahead_frames: 0,
+             late_frames: 0,
+             display_delta_ms: 0,
++            stats: VideoStats::default(),
+         }
+     }
+ }
+@@ -81,6 +124,7 @@ impl TcpSession for ScreenReceiverSession {
+                     warn!("Received video frame before media clock was synchronized! Using pts = Instant::now()");
+                 }
+ 
++                let frame_bytes = msg.data.len();
+                 let frame = msg
+                     .video_decode(config, self.clock.as_ref())
+                     .map_err(|e| RtspError::ProtocolViolationString(format!("failed to scan NAL offsets in VideoFrame: {e:?}")))?
+@@ -123,6 +167,8 @@ impl TcpSession for ScreenReceiverSession {
+                     warn!("Received keyframe");
+                 }
+ 
++                self.stats
++                    .on_frame(now, frame_bytes, frame.is_known_keyframe(), config, self.late_frames);
+                 self.prev_frame.replace(now);
+                 self.sink.process_frame(frame).await?;
+             }
+@@ -138,6 +184,10 @@ impl TcpSession for ScreenReceiverSession {
+                 };
+ 
+                 debug!("Received VideoConfig: {config:?}");
++                info!(
++                    "Video config {}x{} hevc={} latency={:?} sps={:02x?}",
++                    config.width, config.height, config.hevc, self.video_latency, config.avcc.sps_pps
++                );
+ 
+                 self.sink.set_avcc_config(config.clone()).await?;
+                 self.config.replace(config);
+diff --git a/catplay_carplay_rx_gadget/src/iap2_session.rs b/catplay_carplay_rx_gadget/src/iap2_session.rs
+index ac1d9de..687b61f 100644
+--- a/catplay_carplay_rx_gadget/src/iap2_session.rs
++++ b/catplay_carplay_rx_gadget/src/iap2_session.rs
+@@ -178,23 +178,28 @@ impl CarPlayServerSession {
+     }
+ 
+     pub fn on_now_playing(&mut self, np: NowPlayingUpdate) {
++        // Detect a new artwork transfer id on EVERY update, including the FIRST of the
++        // session. Previously this ran only in the else-branch, so the first track of a
++        // session never registered its artwork id and on_file_event dropped its transfer
++        // -> the cover never appeared (notably after a reconnect, which starts a fresh
++        // session with now_playing == None).
++        if let Some(Some(artwork_file_transfer_id)) = np
++            .media_item_attributes
++            .as_ref()
++            .map(|m| m.media_item_artwork_file_transfer_identifier)
++            && Some(artwork_file_transfer_id) != self.now_playing_next_cover_art
++        {
++            info!("Cover art invalidated; waiting for transfer ID {artwork_file_transfer_id}");
++            self.publish(CarPlayServerSessionEventTx::CoverArtInvalidated);
++
++            self.now_playing_next_cover_art
++                .replace(artwork_file_transfer_id);
++            self.cover_art_transfer_start.replace(Instant::now());
++        }
++
+         if self.now_playing.is_none() {
+             self.now_playing.replace(np);
+         } else {
+-            if let Some(Some(artwork_file_transfer_id)) = np
+-                .media_item_attributes
+-                .as_ref()
+-                .map(|m| m.media_item_artwork_file_transfer_identifier)
+-                && Some(artwork_file_transfer_id) != self.now_playing_next_cover_art
+-            {
+-                info!("Cover art invalidated; waiting for transfer ID {artwork_file_transfer_id}");
+-                self.publish(CarPlayServerSessionEventTx::CoverArtInvalidated);
+-
+-                self.now_playing_next_cover_art
+-                    .replace(artwork_file_transfer_id);
+-                self.cover_art_transfer_start.replace(Instant::now());
+-            }
+-
+             let latest = self.now_playing.as_mut().unwrap();
+             latest.deep_merge(np);
+             debug!("Now playing: {latest:?}");
+@@ -409,6 +414,12 @@ impl CarPlayServerSession {
+     }
+ }
+ 
++/// FNV-1a: tells equal covers apart from different ones in the log.
++fn short_sum(data: &[u8]) -> u32 {
++    data.iter()
++        .fold(0x811c_9dc5, |sum, byte| (sum ^ u32::from(*byte)).wrapping_mul(0x0100_0193))
++}
++
+ #[async_trait]
+ impl CsmSession for CarPlayServerSession {
+     async fn start(&mut self, _handle: CsmClientHandleRef) -> CsmSessionResult<()> {
+@@ -416,6 +427,12 @@ impl CsmSession for CarPlayServerSession {
+     }
+ 
+     async fn on_file_event(&mut self, id: u8, ev: CsmFileTransferEvent, _handle: CsmClientHandleRef) -> CsmSessionResult<()> {
++        match &ev {
++            CsmFileTransferEvent::Offer { size, .. } => info!("iPhone offers file {id}: {size} bytes"),
++            CsmFileTransferEvent::Completed { data, .. } => info!("File {id} received: {} bytes, sum {:08x}", data.len(), short_sum(data)),
++            CsmFileTransferEvent::Cancelled => info!("iPhone withdrew file {id}"),
++        }
++
+         if Some(id) != self.now_playing_next_cover_art {
+             debug!("Ignored event for file transfer id {id}");
+             return Ok(());
+@@ -427,6 +444,10 @@ impl CsmSession for CarPlayServerSession {
+                 info!("New cover art with size {size}; took {:?}", Instant::now() - transfer_start);
+                 self.publish(CarPlayServerSessionEventTx::CoverArt(data));
+             }
++            CsmFileTransferEvent::Offer { size: 0, .. } => {
++                info!("No cover art under transfer ID {id}");
++                self.publish(CarPlayServerSessionEventTx::CoverArt(Vec::new()));
++            }
+             CsmFileTransferEvent::Cancelled => {
+                 warn!("Cover art transfer was cancelled at file id {id}");
+                 self.publish(CarPlayServerSessionEventTx::CoverArtFailure);
+diff --git a/catplay_carplay_rx_gadget/src/server_wireless.rs b/catplay_carplay_rx_gadget/src/server_wireless.rs
+index 7e3b26c..d25b754 100644
+--- a/catplay_carplay_rx_gadget/src/server_wireless.rs
++++ b/catplay_carplay_rx_gadget/src/server_wireless.rs
+@@ -340,7 +340,8 @@ impl<T: AirPlayReceiverSink> Reconcilable for CarPlayWirelessGadget<T> {
+                     wifi_channel: self.channel,
+                     is_usb_transport: false,
+                     has_gps: true,
+-                    wants_now_playing: false,
++                    // For tests on the bench: covers without a car
++                    wants_now_playing: std::env::var_os("CATPLAY_BENCH_NOW_PLAYING").is_some(),
+                     ..CarPlaySessionIdentity::default()
+                 };
+ 
+@@ -373,6 +374,18 @@ impl<T: AirPlayReceiverSink> Reconcilable for CarPlayWirelessGadget<T> {
+                     .into();
+                 }
+ 
++                if let Some(bluetooth) = self.bluetooth.as_mut()
++                    && let Err(err) = bluetooth.enable_pairing().await
++                {
++                    // Without the agent no phone can pair, so keep trying instead of going on
++                    warn!("Failed to enable pairing: {err:?}");
++                    return LocalState::StartingBluetoothPower {
++                        hci: hci.into(),
++                        mac: *mac,
++                    }
++                    .into();
++                }
++
+                 LocalState::WaitingForInterface { iface: self.iface.clone() }.into()
+             }
+             LocalState::WaitingForInterface { iface } => {
+@@ -473,18 +486,58 @@ impl<T: AirPlayReceiverSink> Reconcilable for CarPlayWirelessGadget<T> {
+                         // arrives late (or turns Bluetooth on late) still gets reconnected. The task is
+                         // dropped, and the paging stops, once a session is received.
+                         const INVITE_RETRY_SLOW: Duration = Duration::from_millis(10000);
++                        // A phone that has forgotten us needs the link to itself to pair again: each invite with the
++                        // old key makes BlueZ drop that link 2 s later.
++                        const FORGOTTEN_PAUSE: Duration = Duration::from_secs(60);
+ 
+                         let invite_deadline = Instant::now() + INVITE_DEADLINE;
+                         let mut last_err = None;
+                         let mut slow = false;
+ 
++                        // Re-assert Trusted on the peer before paging: without it BlueZ can wipe the
++                        // link keys on a rejected/unanswered connection, forcing a "forget + re-pair".
++                        let (paired0, bonded0, trusted0) =
++                            BluetoothManager::peer_link_state(&hci, &peer_mac).await;
++                        info!(
++                            "Reconnect to {peer_mac}: link state before trust — paired={paired0} bonded={bonded0} trusted={trusted0}"
++                        );
++                        if let Err(err) = BluetoothManager::set_peer_trusted(&hci, &peer_mac).await {
++                            warn!("Failed to re-assert Trusted on {peer_mac} before paging: {err:?}");
++                        }
++                        let (paired1, bonded1, trusted1) =
++                            BluetoothManager::peer_link_state(&hci, &peer_mac).await;
++                        info!(
++                            "Reconnect to {peer_mac}: link state after trust — paired={paired1} bonded={bonded1} trusted={trusted1}"
++                        );
++
+                         loop {
+                             match BluetoothManager::invite_iphone(&hci, &peer_mac).await {
+                                 Ok(_) => {
+-                                    info!("Successful reconnect to iPhone peer {peer_mac}");
++                                    // The iAP2 profile connected; stop paging and let the server bring
++                                    // up the CarPlay session. Re-paging here (calling Connect again on
++                                    // an establishing link) tears the session down and regressed the
++                                    // reconnect into a black screen, so return instead of looping.
++                                    info!("Reconnected iAP2 profile to iPhone peer {peer_mac}");
+                                     return;
+                                 }
++                                Err(err) if err.is_key_missing() => {
++                                    warn!("iPhone {peer_mac} has forgotten us, leaving it {FORGOTTEN_PAUSE:?} to pair again");
++                                    if let Err(err) = BluetoothManager::reopen_pairing(&hci).await {
++                                        warn!("Failed to reopen pairing: {err:?}");
++                                    }
++                                    sleep(FORGOTTEN_PAUSE).await;
++                                    continue;
++                                }
+                                 Err(err) => {
++                                    if last_err.is_none() {
++                                        let (p, b, t) =
++                                            BluetoothManager::peer_link_state(&hci, &peer_mac).await;
++                                        if b {
++                                            warn!("Reconnect to {peer_mac}: first invite failed (paired={p} bonded={b} trusted={t}), will keep paging: {err:?}");
++                                        } else {
++                                            warn!("Reconnect to {peer_mac}: first invite failed and BOND IS GONE (paired={p} bonded={b} trusted={t}) — Trusted re-assert cannot restore a wiped link key, phone must re-pair: {err:?}");
++                                        }
++                                    }
+                                     last_err.replace(err);
+                                 }
+                             }
+diff --git a/catplay_carplay_tx_gadget/src/carplay_client_session.rs b/catplay_carplay_tx_gadget/src/carplay_client_session.rs
+index 2c748d1..2d60536 100644
+--- a/catplay_carplay_tx_gadget/src/carplay_client_session.rs
++++ b/catplay_carplay_tx_gadget/src/carplay_client_session.rs
+@@ -1,12 +1,14 @@
++use std::sync::{Arc, Mutex};
+ use std::time::Instant;
+ 
+ use async_trait::async_trait;
++use tokio::sync::watch;
+ use catplay_csm::{
+     decoder::{AsCsmPacket, CsmFlag, CsmPacked, CsmPacketBox, CsmPacketId, CsmPacketUtil},
+     files::FileTransferSetupMetaType,
+     msg::*,
+ };
+-use catplay_iap2_client::{CsmClientHandleRef, CsmSession, CsmSessionError, CsmSessionResult};
++use catplay_iap2_client::{CsmClientHandleRef, CsmFileTransferEvent, CsmSession, CsmSessionError, CsmSessionResult};
+ use catplay_lingo::{
+     CommandKey, Iap1Message, lingo_0x0 as general,
+     lingos::{LingoMessage, lingo_0x3 as display, lingo_0x4 as extended, lingo_0xa as audio},
+@@ -15,12 +17,35 @@ use catplay_lingo::{
+ use catplay_mfi::{MfiVersion, detect_mfi_version};
+ use log::{debug, warn};
+ 
++use crate::now_playing::{CarNowPlaying, NowPlayingShared};
++
+ #[derive(Default)]
+ pub struct CarPlayClientSession {
+     id: IdentificationInformation,
+     rejected_start_session: bool,
+     start: Option<Instant>,
+-    artwork_tx: Option<u8>,
++    /// Receiver of merged now-playing snapshots fed from the RX session; `None` when
++    /// this session was created without a now-playing source (e.g. tests).
++    np_rx: Option<watch::Receiver<NowPlayingShared>>,
++    /// What the car knows; nothing is pushed before it subscribes via StartNowPlayingUpdates.
++    car_now_playing: Arc<Mutex<CarNowPlaying>>,
++    /// Ensures the background push task is spawned at most once per session.
++    push_task_spawned: bool,
++    /// Owns the background push task's lifetime: the task holds a Weak to this and exits
++    /// when it can no longer upgrade (i.e. this session was dropped). The shared watch
++    /// sender outlives the session and is_closed() is not reliable, so without this the
++    /// task would linger and multiply pushes across reconnects.
++    task_owner: Arc<()>,
++}
++
++impl CarPlayClientSession {
++    /// Create a session wired to a now-playing source fed by the RX side.
++    pub fn new(np_rx: watch::Receiver<NowPlayingShared>) -> Self {
++        Self {
++            np_rx: Some(np_rx),
++            ..Default::default()
++        }
++    }
+ }
+ 
+ fn rejected_ids(declared: &[u16], unsupported: &[u16]) -> Option<CsmPacked<u16>> {
+@@ -34,7 +59,7 @@ fn rejected_ids(declared: &[u16], unsupported: &[u16]) -> Option<CsmPacked<u16>>
+ 
+ impl CarPlayClientSession {
+     pub fn send(&mut self, packet: &dyn AsCsmPacket, handle: &CsmClientHandleRef) -> CsmSessionResult<()> {
+-        warn!(
++        debug!(
+             "<- Outgoing packet @ {:?}: {:?}",
+             Instant::now() - self.start.unwrap(),
+             packet.as_csm()
+@@ -48,7 +73,8 @@ impl CarPlayClientSession {
+         handle.send_lingo(outgoing)
+     }
+ 
+-    pub fn send_now_playing(&mut self, handle: CsmClientHandleRef) -> CsmSessionResult<()> {
++    /// Blanks the now-playing fields of the car. Returns the transfer ids of the empty covers.
++    pub fn send_now_playing(&mut self, handle: CsmClientHandleRef) -> CsmSessionResult<impl Iterator<Item = u8> + use<>> {
+         let first_tx = handle.send_file_reserve();
+         let next_tx = handle.send_file_reserve();
+ 
+@@ -164,9 +190,7 @@ impl CarPlayClientSession {
+             handle.send_file(next_tx, FileTransferSetupMetaType::NowPlayingArtworkData.into(), &[], Vec::new());
+         }
+ 
+-        self.artwork_tx = first_tx;
+-
+-        Ok(())
++        Ok(first_tx.into_iter().chain(next_tx))
+     }
+ 
+     async fn handle_legacy_message(
+@@ -693,6 +717,21 @@ impl CsmSession for CarPlayClientSession {
+             .await
+     }
+ 
++    async fn on_file_event(&mut self, id: u8, ev: CsmFileTransferEvent, handle: CsmClientHandleRef) -> CsmSessionResult<()> {
++        if !matches!(ev, CsmFileTransferEvent::Cancelled) {
++            return Ok(());
++        }
++        let mut car = self.car_now_playing.lock().unwrap();
++        if car.transfer_failed(id)
++            && let Some(np_rx) = &self.np_rx
++        {
++            warn!("The car gave up on cover {id}; offering it again");
++            let now = np_rx.borrow().clone();
++            car.push(&handle, &now)?;
++        }
++        Ok(())
++    }
++
+     async fn start(&mut self, _handle: CsmClientHandleRef) -> CsmSessionResult<()> {
+         if self.start.is_none() {
+             self.start.replace(Instant::now());
+@@ -701,6 +740,36 @@ impl CsmSession for CarPlayClientSession {
+         if !_handle.is_downgrade() {
+             self.send(&StartIdentification::default(), &_handle)?;
+         }
++
++        // Spawn a background task (once) that forwards merged now-playing snapshots from
++        // the RX side to the car as they change. The trait permits sending outside
++        // start()/respond() via the handle. Pushes are gated on `subscribed` so nothing
++        // goes out before the car asks for now-playing updates.
++        if !self.push_task_spawned
++            && let Some(np_rx) = self.np_rx.clone()
++        {
++            self.push_task_spawned = true;
++            let handle = _handle.clone();
++            let car = self.car_now_playing.clone();
++            let task_weak = Arc::downgrade(&self.task_owner);
++            let mut np_rx = np_rx;
++            tokio::spawn(async move {
++                loop {
++                    if np_rx.changed().await.is_err() {
++                        break; // RX now-playing source dropped
++                    }
++                    if task_weak.upgrade().is_none() || handle.is_closed() {
++                        break; // this session ended; don't linger/flood across reconnects
++                    }
++                    let mut car = car.lock().unwrap();
++                    let now = np_rx.borrow_and_update().clone();
++                    if car.push(&handle, &now).is_err() {
++                        break; // link closed
++                    }
++                }
++            });
++        }
++
+         Ok(())
+     }
+ 
+@@ -708,7 +777,7 @@ impl CsmSession for CarPlayClientSession {
+         if self.start.is_none() {
+             self.start.replace(Instant::now());
+         }
+-        warn!("-> Incoming packet @ {:?}: {:?}", Instant::now() - self.start.unwrap(), packet);
++        debug!("-> Incoming packet @ {:?}: {:?}", Instant::now() - self.start.unwrap(), packet);
+ 
+         if let Some(id) = IdentificationInformation::cast(&packet) {
+             if id.wants_tx(CarPlayStartSession::PACKET_ID) {
+@@ -842,8 +911,15 @@ impl CsmSession for CarPlayClientSession {
+         }
+ 
+         if let Some(snpu) = packet.cast::<StartNowPlayingUpdates>() {
+-            debug!("Got now playing request??: {snpu:?}");
+-            self.send_now_playing(_handle.clone())?;
++            debug!("Got now playing request: {snpu:?}");
++            let car = self.car_now_playing.clone();
++            let mut car = car.lock().unwrap();
++            let placeholders = self.send_now_playing(_handle.clone())?;
++            car.subscribe(placeholders);
++            if let Some(np_rx) = &self.np_rx {
++                let now = np_rx.borrow().clone();
++                car.push(&_handle, &now)?;
++            }
+         }
+ 
+         if let Some(request) = packet.cast::<StartBluetoothConnectionUpdates>() {
+diff --git a/catplay_carplay_tx_gadget/src/client.rs b/catplay_carplay_tx_gadget/src/client.rs
+index 9316a03..0c78911 100644
+--- a/catplay_carplay_tx_gadget/src/client.rs
++++ b/catplay_carplay_tx_gadget/src/client.rs
+@@ -23,7 +23,8 @@ use catplay_util::{
+ };
+ use log::{debug, error, info, warn};
+ 
+-use crate::carplay_client_session::CarPlayClientSession;
++use crate::{carplay_client_session::CarPlayClientSession, now_playing::NowPlayingShared};
++use tokio::sync::watch;
+ 
+ /// CarPlay transmitter (iPhone)
+ pub struct CarPlayUsbClientGadget {
+@@ -54,8 +55,11 @@ impl CarPlayUsbClientGadget {
+         udc: Option<&str>,
+         homekit: HomekitStorageRef,
+         pinned: bool,
++        np_rx: watch::Receiver<NowPlayingShared>,
+     ) -> GadgetResult<Reconciler<Self>> {
+-        let g = CarPlayPhoneGadget::new_with_csm(udc, iphone_instance, pinned, || CarPlayClientSession::default())?;
++        let g = CarPlayPhoneGadget::new_with_csm(udc, iphone_instance, pinned, move || {
++            CarPlayClientSession::new(np_rx.clone())
++        })?;
+         Ok(Reconciler::new(
+             Self {
+                 g,
+diff --git a/catplay_carplay_tx_gadget/src/lib.rs b/catplay_carplay_tx_gadget/src/lib.rs
+index 3f254a9..1419487 100644
+--- a/catplay_carplay_tx_gadget/src/lib.rs
++++ b/catplay_carplay_tx_gadget/src/lib.rs
+@@ -1,2 +1,5 @@
+ pub mod carplay_client_session;
++mod now_playing;
+ pub mod client;
++
++pub use now_playing::NowPlayingShared;
+diff --git a/catplay_carplay_tx_gadget/src/now_playing.rs b/catplay_carplay_tx_gadget/src/now_playing.rs
+new file mode 100755
+index 0000000..c222470
+--- /dev/null
++++ b/catplay_carplay_tx_gadget/src/now_playing.rs
+@@ -0,0 +1,526 @@
++//! Track metadata and album covers on their way from the iPhone to the car.
++//!
++//! The car keeps the last cover by its transfer id and asks for the artwork on its own about 0.2 s after a new
++//! title. So, like an iPhone, we give every cover an id of its own, announce it as soon as the iPhone announces the
++//! cover, and offer the file under that id once its bytes are here. Until then the car shows no cover rather than
++//! the previous one.
++
++use std::hash::{Hash, Hasher};
++use std::sync::Arc;
++
++use catplay_csm::{files::FileTransferSetupMetaType, msg::*};
++use catplay_iap2_client::{CsmClientHandleRef, CsmSessionResult};
++use log::{debug, info, warn};
++
++/// Latest now-playing state of the iPhone, shared with the car-facing session.
++#[derive(Clone, Default)]
++pub struct NowPlayingShared {
++    /// Fully merged snapshot.
++    update: Option<NowPlayingUpdate>,
++    /// Identifies the current cover. The iPhone's own ids start over with each of its sessions.
++    cover_gen: u64,
++    /// The iPhone's transfer id of the current cover, `None` until it announces one.
++    iphone_id: Option<u8>,
++    /// JPEG of the current cover, `None` while it is still on its way; empty if there is none.
++    cover: Option<Arc<Vec<u8>>>,
++    session: u64,
++}
++
++impl NowPlayingShared {
++    /// Forgets the previous iPhone session. Changes made on behalf of an older session are ignored from now on.
++    pub fn start_session(&mut self) -> u64 {
++        *self = Self {
++            session: self.session + 1,
++            cover_gen: self.cover_gen + 1,
++            ..Self::default()
++        };
++        self.session
++    }
++
++    pub fn set_update(&mut self, session: u64, update: NowPlayingUpdate) {
++        if session != self.session {
++            return;
++        }
++        let id = update
++            .media_item_attributes
++            .as_ref()
++            .and_then(|media| media.media_item_artwork_file_transfer_identifier);
++        if id.is_some() && id != self.iphone_id {
++            self.iphone_id = id;
++            self.cover_gen += 1;
++            self.cover = None;
++        }
++        self.update = Some(update);
++    }
++
++    /// An empty `jpeg` means that the track has no cover.
++    pub fn set_cover(&mut self, session: u64, jpeg: Vec<u8>) {
++        if session != self.session {
++            return;
++        }
++        match self.cover.as_deref() {
++            Some(known) if *known == jpeg => return,
++            // A placeholder replaced by the real cover: the car needs a new id for it
++            Some(_) => self.cover_gen += 1,
++            None => {}
++        }
++        self.cover = Some(Arc::new(jpeg));
++    }
++}
++
++/// What the car has been told so far.
++#[derive(Default)]
++pub(crate) struct CarNowPlaying {
++    subscribed: bool,
++    media_hash: Option<u64>,
++    playback_hash: Option<u64>,
++    announced_gen: Option<u64>,
++    cover_id: Option<u8>,
++    offered: bool,
++    /// Cover offered a second time because the car gave up on the first transfer.
++    retried_gen: Option<u64>,
++    /// Transfers the car no longer needs.
++    outdated: Vec<u8>,
++}
++
++impl CarNowPlaying {
++    /// The car (re)subscribed and has just been sent blank fields with the `placeholders` as covers.
++    pub fn subscribe(&mut self, placeholders: impl IntoIterator<Item = u8>) {
++        let outdated = self.outdated.drain(..).chain(self.cover_id).chain(placeholders).collect();
++        *self = Self {
++            subscribed: true,
++            outdated,
++            ..Self::default()
++        };
++    }
++
++    /// The car gave up on a transfer. Returns true if the cover has to be pushed again; each one gets a single retry.
++    pub fn transfer_failed(&mut self, id: u8) -> bool {
++        if self.cover_id != Some(id) || self.retried_gen == self.announced_gen {
++            return false;
++        }
++        self.retried_gen = self.announced_gen.take();
++        true
++    }
++
++    /// Sends what has changed since the last push. Returns `Err` only if the link is closed.
++    pub fn push(&mut self, handle: &CsmClientHandleRef, now: &NowPlayingShared) -> CsmSessionResult<()> {
++        let Some(update) = now.update.as_ref().filter(|_| self.subscribed) else {
++            return Ok(());
++        };
++
++        let mut announced = None;
++        // Without an iPhone id there is only something to announce if the car still shows an older cover
++        if (now.iphone_id.is_some() || self.cover_id.is_some()) && self.announced_gen != Some(now.cover_gen) {
++            // Before the new offer: the car aborts whatever it is downloading, not just the given id
++            for id in self.outdated.drain(..).chain(self.cover_id.take()) {
++                handle.send_file_cancel(id);
++            }
++            announced = handle.send_file_reserve();
++            if announced.is_some() {
++                self.cover_id = announced;
++                self.announced_gen = Some(now.cover_gen);
++                self.offered = false;
++            } else {
++                warn!("No free transfer id for the cover");
++            }
++        }
++
++        let mut media = update.media_item_attributes.clone();
++        if let Some(media) = media.as_mut() {
++            media.media_item_artwork_file_transfer_identifier = None;
++        }
++        let media_hash = Some(hash_debug(&media));
++        let playback_hash = Some(hash_debug(&update.playback_attributes));
++        let media_changed = media_hash != self.media_hash;
++        let playback_changed = playback_hash != self.playback_hash;
++
++        // Absent fields mean "unchanged" to the car
++        let mut out = NowPlayingUpdate {
++            media_item_attributes: media.filter(|_| media_changed),
++            playback_attributes: update.playback_attributes.clone().filter(|_| playback_changed),
++        };
++        if announced.is_some() {
++            out.media_item_attributes
++                .get_or_insert_with(Default::default)
++                .media_item_artwork_file_transfer_identifier = announced;
++        }
++
++        if out.media_item_attributes.is_some() || out.playback_attributes.is_some() {
++            handle.send(&out)?;
++        }
++        if media_changed || announced.is_some() {
++            let title = update
++                .media_item_attributes
++                .as_ref()
++                .and_then(|media| media.media_item_title.as_deref());
++            info!(
++                "NowPlaying -> car: title={title:?} media={media_changed} cover id={announced:?} gen={}",
++                now.cover_gen
++            );
++        } else {
++            debug!("NowPlaying -> car: playback only");
++        }
++        self.media_hash = media_hash;
++        self.playback_hash = playback_hash;
++
++        if let (Some(id), Some(jpeg), false) = (self.cover_id, now.cover.as_ref(), self.offered)
++            && self.announced_gen == Some(now.cover_gen)
++        {
++            info!("Cover -> car: id={id} gen={} size={}", now.cover_gen, jpeg.len());
++            handle.send_file(id, FileTransferSetupMetaType::NowPlayingArtworkData.into(), &[], jpeg.to_vec());
++            self.offered = true;
++        }
++        Ok(())
++    }
++}
++
++fn hash_debug<T: core::fmt::Debug>(v: &T) -> u64 {
++    let mut h = std::collections::hash_map::DefaultHasher::new();
++    format!("{v:?}").hash(&mut h);
++    h.finish()
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use catplay_csm::decoder::{AsCsmPacket, CsmPacketBox};
++    use catplay_iap2_client::{CsmClientHandle, CsmRemote, CsmSessionStatus};
++    use std::collections::BTreeMap;
++    use std::sync::Mutex;
++
++    /// Artwork rules of the Peugeot NAC, as read from its libiap.so.
++    #[derive(Default)]
++    struct Nac {
++        title: String,
++        current: Option<u8>,
++        /// Kept by transfer id, whatever track it belongs to.
++        cached: Option<(u8, Vec<u8>)>,
++        /// Offers not downloaded yet.
++        offers: BTreeMap<u8, Vec<u8>>,
++        shown: Option<Vec<u8>>,
++        updates: Vec<NowPlayingUpdate>,
++        files: Vec<(u8, usize)>,
++        taken: Vec<u8>,
++        last: u8,
++        reuse_ids: bool,
++    }
++
++    impl Nac {
++        fn request_artwork(&mut self) {
++            let Some(id) = self.current else { return };
++            if let Some((cached, jpeg)) = &self.cached
++                && *cached == id
++            {
++                self.shown = Some(jpeg.clone());
++                return;
++            }
++            self.cached = self.offers.remove(&id).map(|jpeg| (id, jpeg));
++            self.shown = self.cached.as_ref().map(|(_, jpeg)| jpeg.clone());
++            if self.cached.is_some() {
++                self.taken.retain(|taken| *taken != id); // Success frees the id on our side
++            }
++        }
++    }
++
++    struct Car(CsmRemote, Mutex<Nac>);
++
++    impl CsmClientHandle for Car {
++        fn disconnect(&self) {}
++        fn is_server(&self) -> bool {
++            true
++        }
++        fn is_closed(&self) -> bool {
++            false
++        }
++        fn is_downgrade(&self) -> bool {
++            false
++        }
++        fn is_writable(&self) -> bool {
++            true
++        }
++        fn remote(&self) -> &CsmRemote {
++            &self.0
++        }
++        fn status(&self) -> CsmSessionStatus {
++            CsmSessionStatus::Writable
++        }
++        fn send(&self, packet: &dyn AsCsmPacket) -> CsmSessionResult<()> {
++            let mut nac = self.1.lock().unwrap();
++            let update = packet.as_csm().cast::<NowPlayingUpdate>().unwrap().clone();
++            if let Some(media) = &update.media_item_attributes {
++                if let Some(id) = media.media_item_artwork_file_transfer_identifier {
++                    nac.current = Some(id);
++                }
++                if let Some(title) = &media.media_item_title {
++                    nac.title = title.clone();
++                }
++            }
++            nac.updates.push(update);
++            Ok(())
++        }
++        fn send_all(&self, _: &[CsmPacketBox]) -> CsmSessionResult<()> {
++            Ok(())
++        }
++        fn send_file_reserve(&self) -> Option<u8> {
++            let mut nac = self.1.lock().unwrap();
++            let start = if nac.reuse_ids { 128 } else { nac.last.max(127) as u16 + 1 };
++            let id = (start..=254)
++                .chain(128..=254)
++                .map(|id| id as u8)
++                .find(|id| !nac.taken.contains(id))?;
++            nac.last = id;
++            nac.taken.push(id);
++            Some(id)
++        }
++        fn send_file(&self, id: u8, _: u16, _: &[u8], jpeg: Vec<u8>) {
++            let mut nac = self.1.lock().unwrap();
++            nac.files.push((id, jpeg.len()));
++            nac.offers.insert(id, jpeg);
++            if nac.current == Some(id) {
++                nac.request_artwork();
++            }
++        }
++        fn send_file_cancel(&self, id: u8) {
++            let mut nac = self.1.lock().unwrap();
++            nac.offers.remove(&id);
++            nac.taken.retain(|taken| *taken != id);
++        }
++    }
++
++    struct Bench {
++        shared: NowPlayingShared,
++        session: u64,
++        car: CarNowPlaying,
++        nac: Arc<Car>,
++    }
++
++    impl Bench {
++        fn new(reuse_ids: bool) -> Self {
++            let mut shared = NowPlayingShared::default();
++            let nac = Nac { reuse_ids, ..Nac::default() };
++            let mut car = CarNowPlaying::default();
++            car.subscribe([]);
++            Self {
++                session: shared.start_session(),
++                shared,
++                car,
++                nac: Arc::new(Car(CsmRemote::usb_gadget(), Mutex::new(nac))),
++            }
++        }
++        fn push(&mut self) {
++            let handle: CsmClientHandleRef = self.nac.clone();
++            self.car.push(&handle, &self.shared).unwrap();
++        }
++        fn update(&mut self, title: &str, id: Option<u8>, duration: u32) {
++            let media = NowPlayingUpdateMediaItemAttributes {
++                media_item_title: Some(title.into()),
++                media_item_playback_duration_in_milliseconds: Some(duration as _),
++                media_item_artwork_file_transfer_identifier: id,
++                ..Default::default()
++            };
++            let update = NowPlayingUpdate {
++                media_item_attributes: Some(media),
++                playback_attributes: None,
++            };
++            self.shared.set_update(self.session, update);
++        }
++        fn cover(&mut self, jpeg: &[u8]) {
++            self.shared.set_cover(self.session, jpeg.to_vec());
++        }
++        fn nac(&self) -> std::sync::MutexGuard<'_, Nac> {
++            self.nac.1.lock().unwrap()
++        }
++        fn shown(&self) -> Option<Vec<u8>> {
++            self.nac().shown.clone()
++        }
++    }
++
++    /// The order seen in captures: title with the old id, new id, the car's own request, the bytes.
++    fn next_track(b: &mut Bench, title: &str, old: Option<u8>, id: u8, jpeg: &[u8]) {
++        b.update(title, old, 1);
++        b.push();
++        b.update(title, Some(id), 1);
++        b.push();
++        b.nac().request_artwork();
++        assert_ne!(b.shown().as_deref(), Some(b"A".as_slice()), "old cover on {title}");
++        b.cover(jpeg);
++        b.push();
++    }
++
++    #[test]
++    fn the_car_never_keeps_the_previous_cover() {
++        let mut b = Bench::new(false);
++        next_track(&mut b, "a", None, 128, b"A");
++        assert_eq!(b.shown().unwrap(), b"A");
++        next_track(&mut b, "b", Some(128), 129, b"B");
++        assert_eq!(b.shown().unwrap(), b"B");
++        next_track(&mut b, "none", Some(129), 130, b"");
++        assert_eq!(b.shown().unwrap(), b"");
++        assert_eq!(b.nac().files.len(), 3);
++    }
++
++    #[test]
++    fn a_reused_transfer_id_is_what_brings_the_old_cover_back() {
++        let mut b = Bench::new(true);
++        b.update("a", Some(128), 1);
++        b.cover(b"A");
++        b.push();
++        b.update("b", Some(129), 1);
++        b.cover(b"B");
++        b.push();
++        assert_eq!(b.shown().unwrap(), b"A");
++    }
++
++    #[test]
++    fn covers_follow_the_iphone_cover_only() {
++        let mut b = Bench::new(false);
++        b.update("a", Some(128), 1);
++        b.cover(b"A");
++        b.push();
++        // Duration, the next track of the same album, stop
++        for (title, duration) in [("a", 2), ("a2", 3), ("", 0)] {
++            b.update(title, Some(128), duration);
++            b.push();
++        }
++        assert_eq!(b.nac().files.len(), 1);
++        assert_eq!(b.nac().updates.len(), 4);
++        assert_eq!(b.shown().unwrap(), b"A");
++        // The same picture under a new id is a new cover for the car
++        b.update("c", Some(129), 3);
++        b.push();
++        b.cover(b"A");
++        b.push();
++        assert_eq!(b.nac().files.len(), 2);
++        assert_eq!(b.shown().unwrap(), b"A");
++    }
++
++    #[test]
++    fn a_placeholder_is_replaced_by_the_real_cover() {
++        let mut b = Bench::new(false);
++        b.update("a", Some(128), 1);
++        b.cover(b"");
++        b.push();
++        b.cover(b"");
++        b.push();
++        assert_eq!(b.nac().files.len(), 1);
++        b.cover(b"A");
++        b.push();
++        assert_eq!(b.shown().unwrap(), b"A");
++    }
++
++    #[test]
++    fn a_new_iphone_session_starts_over() {
++        let mut b = Bench::new(false);
++        b.update("a", Some(128), 1);
++        b.cover(b"A");
++        b.push();
++        let old = b.session;
++        b.session = b.shared.start_session();
++        b.shared.set_cover(old, b"late".to_vec());
++        b.update("b", Some(128), 1);
++        b.push();
++        b.nac().request_artwork();
++        assert_eq!(b.shown(), None);
++        b.cover(b"B");
++        b.push();
++        assert_eq!(b.shown().unwrap(), b"B");
++    }
++
++    #[test]
++    fn a_new_iphone_session_without_a_cover_hides_the_old_one() {
++        let mut b = Bench::new(false);
++        b.update("a", Some(128), 1);
++        b.cover(b"A");
++        b.push();
++        b.session = b.shared.start_session();
++        b.update("b", None, 1);
++        b.push();
++        b.nac().request_artwork();
++        assert_eq!(b.shown(), None);
++        b.update("b", Some(128), 1);
++        b.cover(b"B");
++        b.push();
++        assert_eq!(b.shown().unwrap(), b"B");
++    }
++
++    #[test]
++    fn an_aborted_cover_is_offered_once_more() {
++        let mut b = Bench::new(false);
++        b.update("a", Some(128), 1);
++        b.push();
++        let first = b.nac().current.unwrap();
++        b.cover(b"A");
++        b.push();
++        assert!(!b.car.transfer_failed(first + 1));
++        assert!(b.car.transfer_failed(first));
++        b.push();
++        let second = b.nac().current.unwrap();
++        assert_ne!(second, first);
++        assert_eq!(b.nac().files.len(), 2);
++        assert!(!b.car.transfer_failed(second));
++        // The next cover has a retry of its own
++        b.update("b", Some(129), 1);
++        b.cover(b"B");
++        b.push();
++        let third = b.nac().current.unwrap();
++        assert!(b.car.transfer_failed(third));
++    }
++
++    #[test]
++    fn a_new_subscription_gets_everything_again() {
++        let mut b = Bench::new(false);
++        b.update("a", Some(128), 1);
++        b.cover(b"A");
++        b.push();
++        let blank = b.nac.send_file_reserve().unwrap();
++        b.nac().current = Some(blank);
++        b.nac.send_file(blank, 0, &[], Vec::new());
++        assert_eq!(b.shown().unwrap(), b"");
++        b.car.subscribe([blank]);
++        b.push();
++        assert_eq!(b.shown().unwrap(), b"A");
++    }
++
++    #[test]
++    fn random_drives_always_end_with_the_right_cover() {
++        let mut seed = 1u32;
++        let mut random = |n: u32| {
++            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
++            (seed >> 16) % n
++        };
++        let mut b = Bench::new(false);
++        let mut iphone_id = 128u8;
++        for track in 0..3000u32 {
++            if random(20) == 0 {
++                b.session = b.shared.start_session();
++                iphone_id = 128;
++            }
++            let title = track.to_string();
++            let old = (iphone_id > 128).then(|| iphone_id - 1);
++            b.update(&title, old, 1);
++            if random(2) == 0 {
++                b.push();
++            }
++            b.update(&title, Some(iphone_id), 1);
++            if random(4) != 0 {
++                b.push();
++            }
++            if random(2) == 0 {
++                b.nac().request_artwork();
++            }
++            iphone_id = if iphone_id == 254 { 128 } else { iphone_id + 1 };
++            if random(3) == 0 {
++                continue; // skipped before the bytes arrived
++            }
++            b.cover(title.as_bytes());
++            b.push();
++            for _ in 0..random(3) {
++                b.nac().request_artwork();
++            }
++            assert_eq!(b.nac().title, title);
++            assert_eq!(b.shown().unwrap(), title.as_bytes());
++            assert!(b.nac().taken.len() <= 1, "leaked ids");
++        }
++    }
++}
+diff --git a/core/catplay_iap2_link/src/files/incoming.rs b/core/catplay_iap2_link/src/files/incoming.rs
+index 3f1d4af..2bb17ee 100644
+--- a/core/catplay_iap2_link/src/files/incoming.rs
++++ b/core/catplay_iap2_link/src/files/incoming.rs
+@@ -5,6 +5,8 @@ use crate::{FileTransferOp, FileTransferPayload, files::FileTransferEvent};
+ 
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+ enum FileTransferState {
++    /// Offered by the remote, which waits for our Start
++    Offered,
+     Sending,
+     Pause,
+ }
+@@ -21,6 +23,8 @@ struct FileTransferStatus {
+ pub struct FileTransferReceiver {
+     server: bool,
+     incoming: [Option<FileTransferStatus>; 255],
++    /// Offers are not started right away but wait for [`Self::accept`]
++    hold_offers: bool,
+ }
+ 
+ impl FileTransferReceiver {
+@@ -28,9 +32,29 @@ impl FileTransferReceiver {
+         Self {
+             server,
+             incoming: [None; 255],
++            hold_offers: false,
+         }
+     }
+ 
++    pub fn hold_offers(&mut self, hold: bool) {
++        self.hold_offers = hold;
++    }
++
++    /// Starts a held transfer. Nothing happens if the remote has withdrawn it meanwhile.
++    pub fn accept(&mut self, file_id: u8) -> Option<FileTransferPayload> {
++        let status = self.incoming.get_mut(file_id as usize)?.as_mut()?;
++        if status.state != FileTransferState::Offered {
++            return None;
++        }
++
++        status.state = FileTransferState::Sending;
++        Some(FileTransferPayload {
++            file_id,
++            op: FileTransferOp::Start,
++            payload: Vec::new(),
++        })
++    }
++
+     pub fn feed(&mut self, dg: FileTransferPayload) -> (Option<FileTransferPayload>, Option<FileTransferEvent>) {
+         let file_id = dg.file_id;
+         let Some(ev) = FileTransferEvent::try_from(&dg).ok() else {
+@@ -59,20 +83,27 @@ impl FileTransferReceiver {
+                     return (None, None);
+                 }
+ 
+-                let notification = FileTransferPayload {
++                // Head units answer every offer with Pause and send Start once they want the file
++                let hold = self.hold_offers;
++                notify_local.replace(ev);
++                notify_remote.replace(FileTransferPayload {
+                     file_id,
+-                    op: FileTransferOp::Start,
++                    op: match hold {
++                        true => FileTransferOp::Pause,
++                        false => FileTransferOp::Start,
++                    },
+                     payload: Vec::new(),
+-                };
+-
+-                notify_local.replace(ev);
+-                notify_remote.replace(notification);
++                });
+ 
+-                Some(FileTransferStatus {
++                // No data follows for an empty file, so it must not occupy the id
++                (size > 0).then_some(FileTransferStatus {
+                     file_id,
+                     total: size as _,
+                     progress: 0,
+-                    state: FileTransferState::Sending,
++                    state: match hold {
++                        true => FileTransferState::Offered,
++                        false => FileTransferState::Sending,
++                    },
+                 })
+             }
+             FileTransferEvent::Data { data, is_final_chunk } => {
+diff --git a/core/catplay_iap2_link/src/files/outgoing.rs b/core/catplay_iap2_link/src/files/outgoing.rs
+index 4812f05..47b4362 100644
+--- a/core/catplay_iap2_link/src/files/outgoing.rs
++++ b/core/catplay_iap2_link/src/files/outgoing.rs
+@@ -1,5 +1,6 @@
+ use alloc::{vec, vec::Vec};
+-use log::debug;
++use core::sync::atomic::{AtomicU8, Ordering};
++use log::{debug, info};
+ 
+ use crate::{FileTransferOp, FileTransferPayload, files::FileTransferEvent};
+ 
+@@ -165,6 +166,15 @@ impl FileTransferOutgoing {
+     }
+ }
+ 
++/// Last id handed out as a server. It outlives the link: head units keep files by id, so a repeated id brings back
++/// an old file.
++static LAST_SERVER_ID: AtomicU8 = AtomicU8::new(0);
++
++/// Makes the ids of this run start elsewhere than those of the previous one.
++pub fn seed_server_file_ids(seed: u8) {
++    LAST_SERVER_ID.store(seed, Ordering::Relaxed);
++}
++
+ pub struct FileTransferTransmitter {
+     server: bool,
+     taken_ids: [bool; 255],
+@@ -184,16 +194,19 @@ impl FileTransferTransmitter {
+     }
+ 
+     pub fn reserve(&mut self) -> Option<FileTransferReserved> {
+-        let valid_range = if self.server { 128u8..255 } else { 0u8..127 };
+-
+-        for i in valid_range.clone() {
+-            if !self.taken_ids[i as usize] {
+-                self.taken_ids[i as usize] = true;
+-                return Some(FileTransferReserved(i));
+-            }
++        let id = if self.server {
++            let next = LAST_SERVER_ID.load(Ordering::Relaxed).clamp(127, 254) + 1;
++            (next..255)
++                .chain(128..next)
++                .find(|id| !self.taken_ids[*id as usize])?
++        } else {
++            (0..127).find(|id| !self.taken_ids[*id as usize])?
++        };
++        if self.server {
++            LAST_SERVER_ID.store(id, Ordering::Relaxed);
+         }
+-
+-        None
++        self.taken_ids[id as usize] = true;
++        Some(FileTransferReserved(id))
+     }
+ 
+     pub fn cancel_reserved(&mut self, id: FileTransferReserved) {
+@@ -214,12 +227,11 @@ impl FileTransferTransmitter {
+     }
+ 
+     pub fn feed(&mut self, ev: FileTransferPayload) -> (Option<FileTransferPayload>, Option<FileTransferEvent>) {
+-        let session_ref = self.outgoing.get_mut(ev.file_id as usize).unwrap();
+-
+         let valid_range = if self.server { 128u8..255 } else { 0u8..127 };
+         if !valid_range.contains(&ev.file_id) {
+             return (None, None);
+         }
++        let session_ref = self.outgoing.get_mut(ev.file_id as usize).unwrap();
+ 
+         debug!("Feeding TX event: {ev:?}");
+         let file_id = ev.file_id;
+@@ -231,6 +243,10 @@ impl FileTransferTransmitter {
+             let old_state = session.state;
+             session.feed_event(ev);
+             let new_state = session.state;
++            info!(
++                "File {file_id}: {old_state:?} -> {new_state:?}, sent {}/{}",
++                session.progress, session.total
++            );
+             let lev = session.local_event(old_state, new_state);
+             self.reconcile(file_id);
+ 
+diff --git a/core/catplay_iap2_link/src/files/session.rs b/core/catplay_iap2_link/src/files/session.rs
+index 62c82c4..dd85154 100644
+--- a/core/catplay_iap2_link/src/files/session.rs
++++ b/core/catplay_iap2_link/src/files/session.rs
+@@ -3,7 +3,7 @@ use log::debug;
+ 
+ use crate::{
+     FileTransferPayload, LinkSession, Packet, PayloadDecodable,
+-    files::{FileTransferEvent, FileTransferOutgoingSource, FileTransferReceiver, FileTransferReserved, FileTransferTransmitter},
++    files::{FileTransferEvent, FileTransferOutgoingSource, FileTransferCancellable, FileTransferReceiver, FileTransferReserved, FileTransferTransmitter},
+ };
+ 
+ pub struct FileSession {
+@@ -43,6 +43,25 @@ impl FileSession {
+         self.queue_tx.push_back(ret.1);
+     }
+ 
++    /// Withdraws a file, whatever its state. Nothing is sent if it was only reserved or is already done.
++    pub fn withdraw_file(&mut self, id: u8) {
++        if let Some(cancel) = self.tx.cancel(FileTransferCancellable(id)) {
++            self.queue_tx.push_back(cancel);
++        }
++        self.tx.cancel_reserved(FileTransferReserved(id));
++    }
++
++    /// Makes files offered by the remote wait for [`Self::accept_file_rx`].
++    pub fn hold_file_offers(&mut self, hold: bool) {
++        self.rx.hold_offers(hold);
++    }
++
++    pub fn accept_file_rx(&mut self, id: u8) {
++        if let Some(start) = self.rx.accept(id) {
++            self.queue_tx.push_back(start);
++        }
++    }
++
+     pub fn dequeue_local_event(&mut self) -> Option<(u8, FileTransferEvent)> {
+         self.local_events.pop_front()
+     }
+diff --git a/core/catplay_iap2_link/src/files/test.rs b/core/catplay_iap2_link/src/files/test.rs
+index 9e754e3..b2acecc 100644
+--- a/core/catplay_iap2_link/src/files/test.rs
++++ b/core/catplay_iap2_link/src/files/test.rs
+@@ -9,11 +9,18 @@ use std::{
+ };
+ 
+ use crate::{
+-    FileTransferOp, FileTransferPayload, LinkEvent, LinkLayer, LinkStatus, Packet,
++    FileTransferOp, FileTransferPayload, LinkEvent, LinkLayer, LinkSession, LinkStatus, Packet,
+     clock::MockClock,
+-    files::{FileTransferEvent, FileTransferOutgoingSource, FileTransferReserved},
++    files::{FileSession, FileTransferEvent, FileTransferOutgoingSource, FileTransferReceiver, FileTransferReserved, FileTransferTransmitter},
+ };
+ 
++/// Server ids are shared by the whole process, so the tests that look at them take turns.
++static SERVER_IDS: Mutex<()> = Mutex::new(());
++
++fn server_ids() -> std::sync::MutexGuard<'static, ()> {
++    SERVER_IDS.lock().unwrap_or_else(|e| e.into_inner())
++}
++
+ struct LinkLayerFileTest {
+     client_queue: Arc<Mutex<VecDeque<LinkEvent>>>,
+     server_queue: Arc<Mutex<VecDeque<LinkEvent>>>,
+@@ -84,6 +91,7 @@ impl LinkLayerFileTest {
+ 
+ #[test]
+ fn two_link_layers_transfer_file_end_to_end() {
++    let _ids = server_ids();
+     let mut test = LinkLayerFileTest::new();
+     test.sync();
+ 
+@@ -156,6 +164,7 @@ fn two_link_layers_transfer_file_end_to_end() {
+ 
+ #[test]
+ fn setup_for_unknown_transfer_id_is_cancelled_and_reclaimed_end_to_end() {
++    let _ids = server_ids();
+     let mut test = LinkLayerFileTest::new();
+     test.sync();
+ 
+@@ -206,10 +215,106 @@ fn setup_for_unknown_transfer_id_is_cancelled_and_reclaimed_end_to_end() {
+     assert!(server_cancelled);
+     assert!(client_cancelled);
+ 
+-    let reclaimed = test
+-        .server
+-        .files()
+-        .reserve_file_tx()
+-        .expect("reclaimed server file id");
+-    assert_eq!(reclaimed.0, file_id);
++    // Free again, but only after all the other ids have been used
++    let ids: Vec<u8> = (0..127)
++        .map(|_| test.server.files().reserve_file_tx().expect("free id").0)
++        .collect();
++    assert_ne!(ids[0], file_id);
++    assert!(ids.contains(&file_id));
++    assert!(test.server.files().reserve_file_tx().is_none());
++}
++
++#[test]
++fn a_finished_server_id_is_not_repeated_right_away() {
++    let _ids = server_ids();
++    let mut tx = FileTransferTransmitter::new(true);
++    let mut last = None;
++    for _ in 0..300 {
++        let id = tx.reserve().expect("free id");
++        assert!((128..255).contains(&id.0));
++        assert_ne!(Some(id.0), last);
++        last = Some(id.0);
++        tx.cancel_reserved(id);
++    }
++    // A new link goes on from there
++    assert_ne!(FileTransferTransmitter::new(true).reserve().map(|id| id.0), last);
++}
++
++#[test]
++fn a_withdrawn_file_is_cancelled_before_the_next_offer() {
++    let _ids = server_ids();
++    let mut files = FileSession::new(true);
++    let first = files.reserve_file_tx().unwrap();
++    let first_id = first.0;
++    files.send_file(first, 0, &[], FileTransferOutgoingSource::VecData(vec![1]));
++    files.withdraw_file(first_id);
++    files.withdraw_file(first_id);
++
++    // Only reserved: the other side has never heard of it
++    let unused = files.reserve_file_tx().unwrap().0;
++    files.withdraw_file(unused);
++
++    let second = files.reserve_file_tx().unwrap();
++    let second_id = second.0;
++    files.send_file(second, 0, &[], FileTransferOutgoingSource::VecData(vec![2]));
++
++    let mut ids = Vec::new();
++    while let Some(bytes) = files.dequeue_tx(1024) {
++        ids.push(bytes[0]);
++    }
++    assert_eq!(ids, [first_id, first_id, second_id]);
++}
++
++#[test]
++fn an_id_out_of_range_is_ignored() {
++    let mut tx = FileTransferTransmitter::new(true);
++    let (reply, event) = tx.feed(FileTransferPayload {
++        file_id: 255,
++        op: FileTransferOp::Success,
++        payload: vec![],
++    });
++    assert!(reply.is_none() && event.is_none());
++}
++
++fn offer(tx: &mut FileTransferTransmitter) -> FileTransferPayload {
++    let id = tx.reserve().unwrap();
++    tx.setup(id, 0, &[], FileTransferOutgoingSource::VecData(vec![7; 100]))
++        .unwrap()
++        .1
++}
++
++#[test]
++fn a_held_offer_starts_only_when_accepted() {
++    let _ids = server_ids();
++    let mut tx = FileTransferTransmitter::new(true);
++    let mut rx = FileTransferReceiver::new(false);
++    rx.hold_offers(true);
++
++    let setup = offer(&mut tx);
++    let id = setup.file_id;
++    let (remote, local) = rx.feed(setup);
++    assert_eq!(remote.unwrap().op, FileTransferOp::Pause);
++    assert!(matches!(local, Some(FileTransferEvent::Setup { size: 100, .. })));
++
++    let start = rx.accept(id).unwrap();
++    assert_eq!((start.file_id, start.op), (id, FileTransferOp::Start));
++    assert!(rx.accept(id).is_none());
++}
++
++#[test]
++fn an_offer_withdrawn_while_held_is_not_started() {
++    let _ids = server_ids();
++    let mut tx = FileTransferTransmitter::new(true);
++    let mut rx = FileTransferReceiver::new(false);
++    rx.hold_offers(true);
++
++    let setup = offer(&mut tx);
++    let id = setup.file_id;
++    rx.feed(setup);
++    rx.feed(FileTransferPayload {
++        file_id: id,
++        op: FileTransferOp::Cancel,
++        payload: Vec::new(),
++    });
++    assert!(rx.accept(id).is_none());
+ }
+diff --git a/core/catplay_tracing/src/logger.rs b/core/catplay_tracing/src/logger.rs
+index 794be5b..10820f8 100644
+--- a/core/catplay_tracing/src/logger.rs
++++ b/core/catplay_tracing/src/logger.rs
+@@ -3,7 +3,7 @@ use std::io::{self, Write};
+ use std::{
+     fmt::Write as FmtWrite,
+     fs::{File, OpenOptions},
+-    path::Path,
++    path::{Path, PathBuf},
+     sync::{
+         Arc, Mutex, OnceLock,
+         atomic::{AtomicBool, Ordering},
+@@ -59,6 +59,70 @@ impl LogSink for FileAppendLogSink {
+             return;
+         };
+         let _ = file.flush();
++        // Force bytes to flash, not just the OS page cache: the device is powered off by
++        // yanking USB with no unmount, so without fsync the just-written log is lost.
++        let _ = file.sync_all();
++    }
++}
++
++/// Appends across restarts and rotates by size (`x.log` -> `x.log.1` -> ...), so the log
++/// can neither lose the previous run at boot nor fill a small flash partition.
++pub struct RotatingFileLogSink {
++    path: PathBuf,
++    max_bytes: u64,
++    keep: u32,
++    state: Mutex<(File, u64)>,
++}
++
++impl RotatingFileLogSink {
++    /// `keep` is the number of rotated files kept besides the current one.
++    pub fn new(path: impl AsRef<Path>, max_bytes: u64, keep: u32) -> io::Result<Self> {
++        let path = path.as_ref().to_path_buf();
++        let file = OpenOptions::new().create(true).append(true).open(&path)?;
++        let len = file.metadata()?.len();
++        Ok(Self { path, max_bytes, keep, state: Mutex::new((file, len)) })
++    }
++
++    fn rotated(&self, index: u32) -> PathBuf {
++        let mut name = self.path.clone().into_os_string();
++        name.push(format!(".{index}"));
++        name.into()
++    }
++
++    fn rotate(&self) -> io::Result<File> {
++        for index in (1..self.keep).rev() {
++            let _ = std::fs::rename(self.rotated(index), self.rotated(index + 1));
++        }
++        if self.keep > 0 {
++            std::fs::rename(&self.path, self.rotated(1))?;
++        }
++        OpenOptions::new().create(true).write(true).truncate(true).open(&self.path)
++    }
++}
++
++impl LogSink for RotatingFileLogSink {
++    fn write(&self, value: &str) {
++        let Ok(mut state) = self.state.lock() else {
++            return;
++        };
++        let size = value.len() as u64 + 1;
++        if state.1 > 0 && state.1 + size > self.max_bytes {
++            let _ = state.0.sync_all();
++            // Drop the line rather than outgrow the limit if rotation is impossible.
++            let Ok(file) = self.rotate() else {
++                return;
++            };
++            *state = (file, 0);
++        }
++        if writeln!(state.0, "{}", value).is_ok() {
++            state.1 += size;
++        }
++    }
++
++    fn flush(&self) {
++        if let Ok(state) = self.state.lock() {
++            let _ = state.0.sync_all();
++        }
+     }
+ }
+ 
+@@ -589,3 +653,34 @@ fn secondary_logger_writes_via_t_macros_to_file_sink() {
+ 
+     let _ = std::fs::remove_file(path);
+ }
++
++#[cfg(test)]
++mod rotating_sink_tests {
++    use super::*;
++
++    #[test]
++    fn appends_across_restarts_and_stays_within_the_limit() {
++        let dir = std::env::temp_dir().join(format!("catplay-rotating-log-{}", std::process::id()));
++        let _ = std::fs::remove_dir_all(&dir);
++        std::fs::create_dir(&dir).unwrap();
++        let path = dir.join("a.log");
++
++        RotatingFileLogSink::new(&path, 100, 2).unwrap().write("first run");
++        let sink = RotatingFileLogSink::new(&path, 100, 2).unwrap();
++        sink.write("second run");
++        assert_eq!(std::fs::read_to_string(&path).unwrap(), "first run\nsecond run\n");
++
++        for i in 0..100 {
++            sink.write(&format!("line {i:03}"));
++        }
++        sink.flush();
++        let mut names: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).collect();
++        names.sort();
++        assert_eq!(names, ["a.log", "a.log.1", "a.log.2"]);
++        for name in &names {
++            assert!(std::fs::metadata(dir.join(name)).unwrap().len() <= 100);
++        }
++        assert!(std::fs::read_to_string(&path).unwrap().ends_with("line 099\n"));
++        std::fs::remove_dir_all(&dir).unwrap();
++    }
++}

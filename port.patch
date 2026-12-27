@@ -44,6 +44,33 @@ index 7e60a06..aa8469e 100644
          let target = boot.target;
  
          let mut persist_config = PersistConfig::default();
+diff --git a/meta-carplay/recipes-bsp/carlinkit-otalib/src/boot/hostapd/hostapd_boot.rs b/meta-carplay/recipes-bsp/carlinkit-otalib/src/boot/hostapd/hostapd_boot.rs
+index a47b529..7a4217f 100644
+--- a/meta-carplay/recipes-bsp/carlinkit-otalib/src/boot/hostapd/hostapd_boot.rs
++++ b/meta-carplay/recipes-bsp/carlinkit-otalib/src/boot/hostapd/hostapd_boot.rs
+@@ -20,6 +20,8 @@ impl Hostapd {
+             ret = SystemUtil::run_shell("/etc/init.d/hostapd start");
+             if ret.is_err() {
+                 dmesg!("[boot] hostapd returned non-zero exit-code!");
++                // The wide channel may be refused; a narrow one is better than no Wi-Fi at all
++                let _ = SystemUtil::run_shell("sed -i '/^ht_capab=/d' /etc/hostapd.conf");
+                 SystemUtil::sleep(Duration::from_millis(500));
+             } else {
+                 dmesg!("[boot] hostapd has started!");
+diff --git a/meta-carplay/recipes-bsp/carlinkit-otalib/src/boot/hostapd/hostapd_templates.rs b/meta-carplay/recipes-bsp/carlinkit-otalib/src/boot/hostapd/hostapd_templates.rs
+index 35364e3..f78d4d7 100644
+--- a/meta-carplay/recipes-bsp/carlinkit-otalib/src/boot/hostapd/hostapd_templates.rs
++++ b/meta-carplay/recipes-bsp/carlinkit-otalib/src/boot/hostapd/hostapd_templates.rs
+@@ -102,7 +102,8 @@ pub const HOSTAPD_RTL8733BS: &str = concat_nl!(
+     "require_vht=0",
+     "",
+     "#ht_capab=[SHORT-GI-20]",
+-    "#ht_capab=[SHORT-GI-20][SHORT-GI-40][HT40+]",
++    // Same as the stock Baseus firmware; valid with channel 36
++    "ht_capab=[SHORT-GI-20][SHORT-GI-40][HT40+]",
+     "#ht_capab=[SHORT-GI-20][SHORT-GI-40][HT40-]",
+     "#vht_capab=[SHORT-GI-80][SHORT-GI-160]",
+     "",
 diff --git a/meta-carplay/recipes-bsp/carlinkit-otalib/src/boot/mod.rs b/meta-carplay/recipes-bsp/carlinkit-otalib/src/boot/mod.rs
 index 2d56b69..3fcd83a 100644
 --- a/meta-carplay/recipes-bsp/carlinkit-otalib/src/boot/mod.rs
@@ -60,11 +87,66 @@ index 2d56b69..3fcd83a 100644
  pub use boot_params::{BootHardware, BootParams};
  pub use boot_ultra::*;
 +pub use fel_button::FelButton;
+diff --git a/meta-catplay/recipes-apps/files/catplay.sh b/meta-catplay/recipes-apps/files/catplay.sh
+index cd38c57..520a8b8 100644
+--- a/meta-catplay/recipes-apps/files/catplay.sh
++++ b/meta-catplay/recipes-apps/files/catplay.sh
+@@ -15,6 +15,23 @@
+ catplay_bin=/usr/bin/catplay_c2a
+ pidfile=/var/run/catplay.pid
+ logfile=/var/log/catplay.log
++syncpidfile=/var/run/catplay-sync.pid
++
++# The dongle loses power abruptly (USB pulled / ignition cut) with no unmount, so
++# unsynced JFFS2 writes to /persist are lost. When persistent logging is enabled,
++# flush /persist to flash every few seconds so catplay.log/dmesg.log actually land.
++start_syncer() {
++    if grep -Eq '^log_persist=(true|1|yes|on)' /persist/config.txt 2>/dev/null; then
++        if [ ! -s "$syncpidfile" ] || ! kill -0 "$(cat "$syncpidfile" 2>/dev/null)" 2>/dev/null; then
++            ( while true; do sync; sleep 2; done ) &
++            echo $! > "$syncpidfile"
++        fi
++    fi
++}
++stop_syncer() {
++    [ -s "$syncpidfile" ] && kill "$(cat "$syncpidfile" 2>/dev/null)" 2>/dev/null
++    rm -f "$syncpidfile"
++}
+ 
+ case "$1" in
+     start)
+@@ -23,22 +40,26 @@ case "$1" in
+             --background \
+             --make-pidfile --pidfile "$pidfile" \
+             --startas /bin/sh -- -c "$catplay_bin >>'$logfile' 2>&1"
++        start_syncer
+         echo "."
+         ;;
+     stop)
+         echo -n "Stopping catplay: "
+         start-stop-daemon --stop --quiet --pidfile "$pidfile"
++        stop_syncer
+         echo "."
+         ;;
+     restart)
+         echo -n "Stopping catplay: "
+         start-stop-daemon --stop --quiet --pidfile "$pidfile"
++        stop_syncer
+         echo "."
+         echo -n "Starting catplay: "
+         start-stop-daemon --start --quiet \
+             --background \
+             --make-pidfile --pidfile "$pidfile" \
+             --startas /bin/sh -- -c "$catplay_bin >>'$logfile' 2>&1"
++        start_syncer
+         echo "."
+         ;;
+     reload)
 diff --git a/meta-sunxi/conf/machine/include/v851s3/flash-nor.conf b/meta-sunxi/conf/machine/include/v851s3/flash-nor.conf
-index cf17fb3..c2fe759 100644
+index cf17fb3..4030849 100644
 --- a/meta-sunxi/conf/machine/include/v851s3/flash-nor.conf
 +++ b/meta-sunxi/conf/machine/include/v851s3/flash-nor.conf
-@@ -1,15 +1,23 @@
+@@ -1,15 +1,24 @@
 -# Not used for now
 -require conf/system/include/c2a/machine-boot/fit-erofs-light.conf
 -
@@ -99,8 +181,9 @@ index cf17fb3..c2fe759 100644
 +# the SPL cannot read NOR.
 +C2A_MTD_UBOOT_BIN = "${DEPLOY_DIR_IMAGE}/${MACHINE}-u-boot-spl.egon.bin"
 +
-+# Persist tail is JFFS2 on NOR (4 KiB erase blocks), as on the v821 NOR path.
-+JFFS2_ERASEBLOCK = "0x1000"
++# Persist tail is JFFS2 on NOR. 4 KiB sectors are disabled in the kernel
++# (see the machine conf), so NOR erases in 64 KiB blocks -- match the image to it.
++JFFS2_ERASEBLOCK = "0x10000"
 +
 +C2A_OTA_METADATA ?= ""
 diff --git a/meta-sunxi/conf/machine/include/v851s3/kernel.conf b/meta-sunxi/conf/machine/include/v851s3/kernel.conf
@@ -279,6 +362,18 @@ index 350cb89..8f7b4fd 100644
  CONFIG_IO_URING_BPF=y
 +CONFIG_LEDS_GPIO=y
 +CONFIG_LEDS_GROUP_MULTICOLOR=y
+diff --git a/meta-sunxi/recipes-kernel/linux-sunxi/linux-sunxi_git.bb b/meta-sunxi/recipes-kernel/linux-sunxi/linux-sunxi_git.bb
+index bba3427..e25ef9e 100644
+--- a/meta-sunxi/recipes-kernel/linux-sunxi/linux-sunxi_git.bb
++++ b/meta-sunxi/recipes-kernel/linux-sunxi/linux-sunxi_git.bb
+@@ -66,6 +66,7 @@ SRC_URI:append = " file://drivers/mtd/spi-nand/0003-mtd-spinand-add-Foresee-FS35
+ SRC_URI:append = " file://drivers/mtd/0002-mtd-log-SPI-NOR-and-SPI-NAND-chip-IDs.patch"
+ SRC_URI:append = " file://drivers/spi/0002-spi-sun6i-add-V851-half-cycle-sample-mode.patch"
+ SRC_URI:append = " file://drivers/spi/0003-spi-sun6i-add-V851-sample-delay.patch"
++SRC_URI:append = " file://drivers/spi/0004-spi-sunxi-spif-pad-unaligned-v1-DMA-lengths.patch"
+ SRC_URI:append = " file://drivers/crypto/allwinner/sun8i-ce/0001-crypto-sun8i-ce-add-native-AES-CTR.patch"
+ SRC_URI:append = " file://drivers/crypto/allwinner/sun8i-ce/0002-crypto-sun8i-ce-add-CE23-descriptor-support.patch"
+ SRC_URI:append = " file://drivers/crypto/allwinner/sun8i-ce/0003-crypto-sun8i-ce-use-CE23-cipher-descriptors.patch"
 diff --git a/meta-sunxi/recipes-kernel/sunxi-dtb/sunxi-dtb_git.bb b/meta-sunxi/recipes-kernel/sunxi-dtb/sunxi-dtb_git.bb
 index 3c05cd2..43a6bbb 100644
 --- a/meta-sunxi/recipes-kernel/sunxi-dtb/sunxi-dtb_git.bb
