@@ -1,4 +1,4 @@
-# Baseus BS-CG027 — CatPlay firmware port (Allwinner V851s3 + RTL8733BS)
+# Baseus BS-CG027 — CatPlay firmware port (Allwinner V851S + RTL8733BS)
 
 Open-firmware port that makes a cheap Baseus wireless CarPlay dongle drive **both**
 the main screen and the instrument cluster on a PSA head unit (Peugeot 508 / NAC),
@@ -7,22 +7,27 @@ by replacing the dongle's stock closed firmware with the open-source
 
 ## Why
 
-Cheap wireless CarPlay adapters drive only one display. Their firmware does not
-proxy the iPhone's CarPlay session: it opens its own and advertises a limited
-feature set with no `altScreen`. On a NAC with the `06` cluster patch the dongle
+Many cheap wireless CarPlay adapters drive only one display. The stock firmware of this
+one does not proxy the iPhone's CarPlay session: it opens its own and advertises a limited
+feature set with no `altScreen`. On a NAC with feature `06` of
+[NAC Unchained](https://github.com/Omelnyk55/nac_unchained) (the cluster map) the dongle
 then gets a single display, and the cluster stream comes first, so the picture is
 drawn at the cluster's size (small, centered in the main screen).
 
 CatPlay proxies the phone's session and advertises `altScreen` + `viewAreas`, so
 the NAC offers both screens and the dongle forwards both streams. Instead of
 teaching the head unit that the dongle cannot do two screens, the dongle is made
-able to.
+able to. The second screen still needs feature `06` on the NAC.
 
 ## Hardware (Baseus BS-CG027)
 
-- SoC: Allwinner V851s3 (sun8i-v853), DDR2
+- SoC: Allwinner V851S family (sun8i-v853) with 64 MB of DDR2 inside. The chip has no marking.
+  It is not a V851S3, that one has 128 MB. The files here are still called `v851s3`, because
+  the port started from CatPlay's V851S3 machine.
 - Radio: Realtek RTL8733BS (WiFi + BT)
 - Storage: 16 MiB SPI NOR (Winbond W25Q128)
+- Wiring: WiFi power PE6, WiFi enable PE8, Bluetooth reset PD20, Bluetooth on UART2 (PE10-PE13),
+  MFi chip on I2C3 (PH13/PH14, address 0x10), LED on PA6/PA7/PA8, button on the ADC (channel 0)
 - No serial header; recovery is over USB FEL.
 
 ## Status
@@ -33,8 +38,7 @@ Works:
 - In car (Peugeot 508 / NAC 44.06): both screens come up through the dongle, each
   with the correct picture.
 - Status LED driven (cyan) in normal operation.
-- USB FEL recovery by holding the dongle's button at power-on (no pad shorting).
-
+- USB FEL recovery by holding the dongle's button at power-on, as long as this firmware boots.
 - Track title, artist, album and cover on the head unit and the cluster.
 - The iPhone reconnects by itself after power-up, and pairs without a code (the head unit
   does not show the dongle's screen until the user asks for it, so a code could not be seen).
@@ -116,22 +120,31 @@ git apply /path/to/catplay.patch
 
 ## Build
 
-Standard CatPlay firmware build with this machine, for example:
+Standard CatPlay firmware build with this machine (it runs in Docker), for example:
 
 ```sh
-.ci/build-fw.py --firmware-dir . --catplay-dir <catplay-src> \
-  --machine v851s3-rtl8733bs --target c2a-system-bundle --pack-artifacts
+mkdir -p out
+.ci/build-fw.py --firmware-dir . --catplay-dir <catplay-src> --alias baseus \
+  --machine v851s3-rtl8733bs --artifacts-output out
 ```
 
-Output: `.../v851s3-rtl8733bs.c2aflash` (16 MiB NOR image).
+Output: `out/tmp-c2a/v851s3-rtl8733bs/v851s3-rtl8733bs.c2aflash` (16 MiB NOR image).
 
 ## Flashing (USB FEL)
 
-The V851s3 has an on-chip USB recovery mode (FEL); no serial needed.
+The SoC has an on-chip USB recovery mode (FEL); no serial needed. The tool is
+[xfel](https://github.com/xboot/xfel).
 
-1. Enter FEL: hold the dongle's button and power it on / replug. (A software trigger
-   is also built in.)
-2. Flash with [xfel](https://github.com/xboot/xfel):
+1. Enter FEL: hold the dongle's button while plugging it in. If that does not work (the
+   button needs a firmware that boots), short CLK (pin 6) to GND (pin 4) of the flash chip
+   while plugging it in, then let go.
+2. Save the stock firmware first, it is the only way back. Keep the file private:
+
+```sh
+xfel spinor read 0 0x1000000 stock.bin
+```
+
+3. Flash:
 
 ```sh
 xfel spinor write 0 v851s3-rtl8733bs.c2aflash
@@ -147,7 +160,7 @@ xfel spinor write 0x20000 kernel.bin
 ```
 
 If the first `reset` reports "No FEL device found", that just means it already left
-FEL and is booting. To re-flash later, enter FEL the same way and repeat.
+FEL and is booting.
 
 ## Caveat
 
@@ -162,6 +175,6 @@ targets that family and those SoCs have open FEL recovery.
 - [CatPlay](https://github.com/catplay-labs/catplay) and
   [catplay-firmware](https://github.com/catplay-labs/catplay-firmware) by catplay-labs —
   the firmware this port builds on.
-- Context and discussion: nac_unchained issue #80.
+- Context and discussion: [nac_unchained issue #80](https://github.com/Omelnyk55/nac_unchained/issues/80).
 
 See `NOTICE` for licensing.
