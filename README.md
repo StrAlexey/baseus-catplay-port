@@ -30,6 +30,47 @@ able to. The second screen still needs feature `06` on the NAC.
   MFi chip on I2C3 (PH13/PH14, address 0x10), LED on PA6/PA7/PA8, button on the ADC (channel 0)
 - No serial header; recovery is over USB FEL.
 
+## HW301 (this branch)
+
+This branch adds a second board, the SmartBox HW301 (board RSY03 V1.0). **It builds, but
+nobody has run it on a real HW301 yet.** Expect the first flash to need fixes, and use a
+dongle you can lose.
+
+The board is close to the Baseus: same SoC family, same RAM settings, same radio, 16 MiB of
+flash. The wiring is different, and comes from the device tree and logs of its stock firmware:
+
+| | HW301 | Baseus |
+|---|---|---|
+| Flash | Boya BY25Q128 | Winbond W25Q128 |
+| WiFi enable | PH13 | PE8 |
+| Bluetooth enable | PH14 | PD20 |
+| Bluetooth UART2 | PE12/PE13, no RTS/CTS | PE10-PE13 |
+| MFi chip | I2C1, PE8/PE9 | I2C3, PH13/PH14 |
+| LED | PH11, PE7, PH0 | PA6, PA7, PA8 |
+| Button | none | ADC channel 0 |
+
+PE10 and PE11 are held low, as the stock kernel does. The flash is read over two lines instead
+of four, because the kernel cannot switch this chip to four. Bluetooth runs without flow
+control, so its config file differs in one bit. Not known yet: which LED pin is which colour,
+and whether they are active low.
+
+Build it like the Baseus, with the other machine name:
+
+```sh
+mkdir -p out
+.ci/build-fw.py --firmware-dir . --catplay-dir <catplay-src> --alias hw301 \
+  --machine v851se-rtl8733bs-hw301 --artifacts-output out
+```
+
+Output: `out/tmp-c2a/v851se-rtl8733bs-hw301/v851se-rtl8733bs-hw301.c2aflash`.
+
+Flashing is the same as below, but there is no button. So if a bad image
+does not boot, the way back is to short a pin of the flash chip to GND while plugging the
+dongle in. For this board
+[semitop7's notes](https://github.com/semitop7/hw301-carplay#2-over-fel) use pin 2 (DO), with a
+script that saves the stock firmware twice and compares the copies. Do that before you write
+anything.
+
 ## Status
 
 Works:
@@ -69,6 +110,7 @@ New files (in `files/`):
 - `meta-sunxi/conf/machine/v851s3-rtl8733bs.conf` — the machine: NOR boot + RTL8733BS,
   mirrored from the proven `v821b-rtl8733bs` machine.
 - `meta-sunxi/recipes-kernel/sunxi-dtb/files/v851s3-rtl8733bs.dts` — board device tree.
+- `v851se-rtl8733bs-hw301.conf` and `v851se-rtl8733bs-hw301.dts`, next to those two — the HW301.
 - `meta-sunxi/recipes-bsp/u-boot/files/v851s3/v851s_defconfig_nor` — NOR boot overlay for u-boot.
 - `meta-carplay/recipes-bsp/carlinkit-otalib/src/boot/fel_button.rs` — hold-button-to-FEL
   recovery: reads the ADC button on the SoC's GPADC and triggers USB recovery (FEL).
@@ -84,7 +126,9 @@ Edited upstream files (see `port.patch`):
   DRAM / NOR / radio for this board.
 - `carlinkit-otalib` recipe + `boot_ultra.rs` / `mod.rs` — status LED in normal mode and
   the button-to-FEL hook.
-- `sunxi-dtb` recipe — register the board's device tree.
+- `sunxi-dtb` recipe — register the device trees of both boards.
+- `boot_platform.rs` — the button check runs only on the Baseus, the HW301 has no button.
+- `c2a-firmware-rtl8733bs.bb` — switches Bluetooth flow control off for the HW301.
 - `linux-sunxi` recipe — add the SPI flash fix. `/persist` is JFFS2 with 64 KiB blocks.
 - `hostapd_templates.rs` / `hostapd_boot.rs` — the 40 MHz channel and its fallback.
 - `catplay.sh` — optional periodic sync of `/persist`.

@@ -10,8 +10,25 @@ index 0211141..98173d2 100644
      file://src/boot/mod.rs \
      file://src/boot/recovery_gadget.rs \
      file://src/boot/sysctl.rs \
+diff --git a/meta-carplay/recipes-bsp/carlinkit-otalib/src/boot/boot_platform.rs b/meta-carplay/recipes-bsp/carlinkit-otalib/src/boot/boot_platform.rs
+index e359f66..e17a589 100644
+--- a/meta-carplay/recipes-bsp/carlinkit-otalib/src/boot/boot_platform.rs
++++ b/meta-carplay/recipes-bsp/carlinkit-otalib/src/boot/boot_platform.rs
+@@ -289,6 +289,12 @@ impl BootPlatform {
+         ])
+     }
+ 
++    /// Only the Baseus board has the ADC button. Elsewhere the channel may float
++    /// or sit at ground, which would read as "held" and drop to FEL on every boot.
++    pub fn has_fel_button() -> bool {
++        Self::device_tree_matches(&[b"catplay,v851s3-rtl8733bs"])
++    }
++
+     pub fn params<'a>(&self, params: &'a BootParams) -> Result<Boot<'a>, &'static str> {
+         let hardware = params.hardware()?;
+         Ok(match self {
 diff --git a/meta-carplay/recipes-bsp/carlinkit-otalib/src/boot/boot_ultra.rs b/meta-carplay/recipes-bsp/carlinkit-otalib/src/boot/boot_ultra.rs
-index 7e60a06..aa8469e 100644
+index 7e60a06..665c22e 100644
 --- a/meta-carplay/recipes-bsp/carlinkit-otalib/src/boot/boot_ultra.rs
 +++ b/meta-carplay/recipes-bsp/carlinkit-otalib/src/boot/boot_ultra.rs
 @@ -30,6 +30,11 @@ impl BootUltra {
@@ -20,7 +37,7 @@ index 7e60a06..aa8469e 100644
          dmesg!("[boot] Platform: {platform:?}");
 +
 +        // CATPLAY: button held at boot -> FEL (USB recovery), like the stock dongle.
-+        if let BootPlatform::V851 = platform {
++        if BootPlatform::has_fel_button() {
 +            crate::boot::FelButton::check_and_maybe_fel();
 +        }
          let boot = match platform.params(&params) {
@@ -87,6 +104,25 @@ index 2d56b69..3fcd83a 100644
  pub use boot_params::{BootHardware, BootParams};
  pub use boot_ultra::*;
 +pub use fel_button::FelButton;
+diff --git a/meta-carplay/recipes-radio/bundles/c2a-firmware-rtl8733bs.bb b/meta-carplay/recipes-radio/bundles/c2a-firmware-rtl8733bs.bb
+index 931aa81..1ce8b72 100644
+--- a/meta-carplay/recipes-radio/bundles/c2a-firmware-rtl8733bs.bb
++++ b/meta-carplay/recipes-radio/bundles/c2a-firmware-rtl8733bs.bb
+@@ -13,4 +13,12 @@ require bundle.inc
+ require staging-kernel-modules.inc
+ require staging-linux-firmware.inc
+ 
+-PR = "r4"
+\ No newline at end of file
++PR = "r4"
++
++# The HW301 has no RTS/CTS lines, so switch flow control off in the UART entry of the
++# Bluetooth config (byte 12 of the entry, bit 2: 5f -> 5b).
++do_install:append:v851se-rtl8733bs-hw301() {
++    cfg=${D}/lib/firmware/rtl_bt/rtl8723fs_config.bin
++    test "$(od -An -tx1 -j21 -N1 $cfg | tr -d ' ')" = 5f
++    printf '\133' | dd of=$cfg bs=1 seek=21 conv=notrunc
++}
 diff --git a/meta-catplay/recipes-apps/files/catplay.sh b/meta-catplay/recipes-apps/files/catplay.sh
 index cd38c57..520a8b8 100644
 --- a/meta-catplay/recipes-apps/files/catplay.sh
@@ -375,23 +411,32 @@ index bba3427..e25ef9e 100644
  SRC_URI:append = " file://drivers/crypto/allwinner/sun8i-ce/0002-crypto-sun8i-ce-add-CE23-descriptor-support.patch"
  SRC_URI:append = " file://drivers/crypto/allwinner/sun8i-ce/0003-crypto-sun8i-ce-use-CE23-cipher-descriptors.patch"
 diff --git a/meta-sunxi/recipes-kernel/sunxi-dtb/sunxi-dtb_git.bb b/meta-sunxi/recipes-kernel/sunxi-dtb/sunxi-dtb_git.bb
-index 3c05cd2..43a6bbb 100644
+index 3c05cd2..1969736 100644
 --- a/meta-sunxi/recipes-kernel/sunxi-dtb/sunxi-dtb_git.bb
 +++ b/meta-sunxi/recipes-kernel/sunxi-dtb/sunxi-dtb_git.bb
-@@ -4,6 +4,7 @@ LIC_FILES_CHKSUM = "file://${COMMON_LICENSE_DIR}/GPL-2.0-only;md5=801f80980d171d
+@@ -4,6 +4,8 @@ LIC_FILES_CHKSUM = "file://${COMMON_LICENSE_DIR}/GPL-2.0-only;md5=801f80980d171d
  
  FILESEXTRAPATHS:prepend := "${THISDIR}/files:"
  DT_BOARD = "v851s3-aic8800d80"
 +DT_BOARD:v851s3-rtl8733bs = "v851s3-rtl8733bs"
++DT_BOARD:v851se-rtl8733bs-hw301 = "v851se-rtl8733bs-hw301"
  DT_BOARD:v553 = "v553-aic8800d80"
  DT_BOARD:woo = "${@d.getVar('MACHINE').removesuffix('-recov')}"
  DT_BOARD:anyka = "ak3918av130-aic8800d80"
-@@ -28,7 +29,7 @@ DT_INCLUDE:append = " \
+@@ -11,6 +13,7 @@ DT_BOARD:ingenic-x1600 = "x1600-aic8800d80"
+ DT_BOARD:imx6ul = "${MACHINE}"
+ SRC_URI = "file://${DT_BOARD}.dts"
+ SRC_URI:append:imx6ul = " file://imx6ul-c2a.dtsi file://imx6ul-c2a-flash.dtsi"
++SRC_URI:append:v851se-rtl8733bs-hw301 = " file://v851s3-rtl8733bs.dts"
+ SRC_URI:append:v821b-aic8800d80 = " file://v821b-rtl8733bs.dts"
+ 
+ DT_FILES = "${DT_BOARD}.dts"
+@@ -28,7 +31,7 @@ DT_INCLUDE:append = " \
  DT_INCLUDE:append:imx6ul = " ${STAGING_KERNEL_DIR}/arch/${ARCH}/boot/dts/nxp/imx"
  
  C2A_DTC_INTS:append:woo = " CARLINKIT_UBOOT_OFFSET_HEX CARLINKIT_UBOOT_SIZE_HEX CARLINKIT_UBOOT_CSF_OFFSET_HEX CARLINKIT_UBOOT_CSF_SIZE_HEX CARLINKIT_UBOOT_ENV_OFFSET_HEX CARLINKIT_UBOOT_ENV_SIZE_HEX"
 -COMPATIBLE_MACHINE = "^imx6ul-(bcm4335|bcm4358|rtl8822cs)$|^(v851s3-aic8800d80|v553-aic8800d80|v821b-(rtl8733bs|aic8800d80)|ak3918av130-aic8800d80|x1600-aic8800d80)(-recov)?$"
-+COMPATIBLE_MACHINE = "^imx6ul-(bcm4335|bcm4358|rtl8822cs)$|^(v851s3-(aic8800d80|rtl8733bs)|v553-aic8800d80|v821b-(rtl8733bs|aic8800d80)|ak3918av130-aic8800d80|x1600-aic8800d80)(-recov)?$"
++COMPATIBLE_MACHINE = "^imx6ul-(bcm4335|bcm4358|rtl8822cs)$|^(v851s3-(aic8800d80|rtl8733bs)|v851se-rtl8733bs-hw301|v553-aic8800d80|v821b-(rtl8733bs|aic8800d80)|ak3918av130-aic8800d80|x1600-aic8800d80)(-recov)?$"
  
  do_configure() {
      if [ "${MACHINE}" != "${DT_BOARD}" ]; then
