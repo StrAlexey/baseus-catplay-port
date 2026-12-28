@@ -88,10 +88,10 @@ index 2d56b69..3fcd83a 100644
  pub use boot_ultra::*;
 +pub use fel_button::FelButton;
 diff --git a/meta-catplay/recipes-apps/files/catplay.sh b/meta-catplay/recipes-apps/files/catplay.sh
-index cd38c57..520a8b8 100644
+index cd38c57..604866a 100644
 --- a/meta-catplay/recipes-apps/files/catplay.sh
 +++ b/meta-catplay/recipes-apps/files/catplay.sh
-@@ -15,6 +15,23 @@
+@@ -15,30 +15,66 @@
  catplay_bin=/usr/bin/catplay_c2a
  pidfile=/var/run/catplay.pid
  logfile=/var/log/catplay.log
@@ -112,10 +112,26 @@ index cd38c57..520a8b8 100644
 +    [ -s "$syncpidfile" ] && kill "$(cat "$syncpidfile" 2>/dev/null)" 2>/dev/null
 +    rm -f "$syncpidfile"
 +}
++
++# With Android Auto enabled aa_c2a decides when CatPlay runs, and starts it through this script
++# (AA_INNER=1). If aa_c2a dies, CatPlay is started as usual.
++android_auto() {
++    [ -z "$AA_INNER" ] || return 1
++    [ -e /persist/aa_on ] || [ -e /etc/android-auto/on ] || return 1
++    ! pidof aa_c2a >/dev/null || return 1
++    (
++        /usr/bin/aa_c2a run >>/var/log/aa.log 2>&1
++        while grep -q ^aahide /proc/mounts; do umount /sys/class/udc || break; done
++        pidof catplay_c2a >/dev/null || AA_INNER=1 "$0" start
++    ) &
++    return 0
++}
  
  case "$1" in
      start)
-@@ -23,22 +40,26 @@ case "$1" in
++        if android_auto; then exit 0; fi
+         echo -n "Starting catplay: "
+         start-stop-daemon --start --quiet \
              --background \
              --make-pidfile --pidfile "$pidfile" \
              --startas /bin/sh -- -c "$catplay_bin >>'$logfile' 2>&1"

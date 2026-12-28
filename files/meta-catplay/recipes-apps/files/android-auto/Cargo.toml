@@ -1,0 +1,12 @@
+[package]
+name = "aa_c2a"
+version = "1.0.0"
+edition = "2024"
+license = "GPL-2.0-only"
+
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

@@ -53,6 +53,27 @@ Known limits:
   warm restart.
 - Tested with one car (Peugeot 508, NAC 44.06) and one iPhone.
 
+## Android Auto (this branch, experimental)
+
+Wireless Android Auto next to CarPlay, in one image. **Not tested on a real dongle, phone or
+car yet**, only in an emulator with the real NAC library that switches phones to Android Auto.
+
+- It is a separate small program (`aa_c2a`). The CatPlay program and the kernel are not changed.
+  The two never run at the same time.
+- The dongle tells the phone its WiFi over Bluetooth, shows itself to the car as an Android
+  phone on a cable, and passes the bytes between WiFi and USB without looking inside.
+- It starts in the mode of the last ride. No iPhone around and a paired Android phone answers:
+  CarPlay stops and Android Auto starts. No Android phone for 40 s: back to CarPlay.
+- Off by default. Set `CATPLAY_ANDROID_AUTO` in the machine conf and build again:
+  `"on"` enables it, `"on hide"` also keeps the dongle off USB until a phone is there.
+- Its log is in `/persist/aa.log`.
+
+Not known yet:
+
+- whether the car gives USB back after CarPlay without unplugging the dongle;
+- the USB speed with a real video stream;
+- with `hide`: whether an iPhone waits while the car is not ready yet.
+
 ## What's here
 
 These are overlay files for
@@ -78,6 +99,10 @@ New files (in `files/`):
   flash driver. A DMA whose length is not word aligned never finished and hung the flash, so
   nothing written to `/persist` survived.
 
+- `meta-catplay/recipes-apps/android-auto_1.0.bb` and `files/android-auto/` — the Android Auto program.
+- `meta-catplay/recipes-apps/usb-f-fs_1.0.bb` — FunctionFS from the kernel's own source, as a
+  separate module, so the kernel image stays the same.
+
 Edited upstream files (see `port.patch`):
 
 - u-boot defconfig + bbappend, kernel defconfig, NOR flash + kernel machine includes —
@@ -87,7 +112,7 @@ Edited upstream files (see `port.patch`):
 - `sunxi-dtb` recipe — register the board's device tree.
 - `linux-sunxi` recipe — add the SPI flash fix. `/persist` is JFFS2 with 64 KiB blocks.
 - `hostapd_templates.rs` / `hostapd_boot.rs` — the 40 MHz channel and its fallback.
-- `catplay.sh` — optional periodic sync of `/persist`.
+- `catplay.sh` — optional periodic sync of `/persist`, and the start of Android Auto when it is enabled.
 
 Changes to the program (see `catplay.patch`):
 
