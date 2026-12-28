@@ -595,14 +595,14 @@ index 83e9fea..6cefeee 100644
          warn!("Tracing is enabled (overhead)");
          SessionTracer::enable_globally();
 diff --git a/c2a/catplay_c2a/src/prod_gadget.rs b/c2a/catplay_c2a/src/prod_gadget.rs
-index bdd3853..8c409f8 100644
+index bdd3853..839ccb0 100644
 --- a/c2a/catplay_c2a/src/prod_gadget.rs
 +++ b/c2a/catplay_c2a/src/prod_gadget.rs
 @@ -9,6 +9,7 @@ use catplay_carplay::{
      carplay_tx::{AirPlayTransmitterImpl, AirPlayTransmitterSessionError, TeardownGuard},
  };
  use catplay_carplay_rx_gadget::{CarPlayWirelessGadget, CarPlayWirelessGadgetError, CarPlayWirelessGadgetState};
-+use catplay_carplay_tx_gadget::NowPlayingShared;
++use catplay_carplay_tx_gadget::{NowPlayingShared, RouteShared};
  use catplay_carplay_tx_gadget::client::{CarPlayUsbClientGadget, CarPlayUsbClientGadgetError, CarPlayUsbClientGadgetStatus};
  use catplay_hap::HomekitStorageRef;
  use catplay_iap2_usb::GadgetError;
@@ -615,7 +615,7 @@ index bdd3853..8c409f8 100644
  
  use crate::proxy_rpc::{CarManager, CarPlayRxSession, TxAdapter, TxAdapterOp};
  
-@@ -53,6 +54,10 @@ pub struct ProdGadget {
+@@ -53,6 +54,12 @@ pub struct ProdGadget {
  
      last_tx: Arc<Mutex<Option<ProdGadgetSession>>>,
      burst_wakeups: bool,
@@ -623,41 +623,46 @@ index bdd3853..8c409f8 100644
 +    /// Shared now-playing state: the RX (iPhone-facing) session publishes merged track
 +    /// metadata and cover art here; each TX (car-facing) session subscribes and relays it.
 +    np_tx: watch::Sender<NowPlayingShared>,
++    /// Same for route guidance.
++    route_tx: watch::Sender<RouteShared>,
  }
  
  #[derive(Clone, PartialEq, Debug, thiserror::Error)]
-@@ -112,6 +117,7 @@ impl ProdGadget {
+@@ -112,6 +119,8 @@ impl ProdGadget {
                  pending_transmitter: Default::default(),
                  last_tx: Default::default(),
                  burst_wakeups: false,
 +                np_tx: watch::channel(NowPlayingShared::default()).0,
++                route_tx: watch::channel(RouteShared::default()).0,
              },
              Ok(ProdGadgetState::Initial),
          )
-@@ -219,6 +225,9 @@ impl Reconcilable for ProdGadget {
+@@ -219,6 +228,10 @@ impl Reconcilable for ProdGadget {
                  Some(&self.cfg.bt_cache_file),
                  {
                      let car = self.last_tx.clone();
 +                    let mfi = self.cfg.mfi.clone();
 +                    let ssid = self.cfg.ssid.clone();
 +                    let np_tx = self.np_tx.clone();
++                    let route_tx = self.route_tx.clone();
  
                      move || {
                          let Some(car) = car.lock().unwrap().clone() else {
-@@ -226,7 +235,7 @@ impl Reconcilable for ProdGadget {
+@@ -226,7 +239,7 @@ impl Reconcilable for ProdGadget {
                          };
  
                          let sess = TxAdapter::new(car.proxy_tx.clone());
 -                        CarPlayRxSession::new(sess)
-+                        CarPlayRxSession::new(sess, mfi.clone(), ssid.clone(), np_tx.clone())
++                        CarPlayRxSession::new(sess, mfi.clone(), ssid.clone(), np_tx.clone(), route_tx.clone())
                      }
                  },
              ));
-@@ -239,6 +248,7 @@ impl Reconcilable for ProdGadget {
+@@ -239,6 +252,8 @@ impl Reconcilable for ProdGadget {
                  self.cfg.udc_tx.as_deref(),
                  self.cfg.homekit_tx.clone(),
                  false,
 +                self.np_tx.subscribe(),
++                self.route_tx.subscribe(),
              )
              .map_err(|err| LocalError::FailedToSetupUsbClient(err))?;
              self.tx.replace(gadget);
@@ -954,15 +959,24 @@ index 5972f61..e9d68f2 100644
      }
  }
 diff --git a/c2a/catplay_c2a/src/proxy_rpc/rx_bridge.rs b/c2a/catplay_c2a/src/proxy_rpc/rx_bridge.rs
-index 5f91163..10db20b 100644
+index 5f91163..f67df0a 100644
 --- a/c2a/catplay_c2a/src/proxy_rpc/rx_bridge.rs
 +++ b/c2a/catplay_c2a/src/proxy_rpc/rx_bridge.rs
-@@ -9,8 +9,14 @@ use catplay_carplay::{
+@@ -1,4 +1,7 @@
+-use std::time::Duration;
++use std::{
++    sync::{Arc, LazyLock},
++    time::Duration,
++};
+ 
+ use async_trait::async_trait;
+ use catplay_carplay::{
+@@ -9,8 +12,14 @@ use catplay_carplay::{
      rtsp_frame::{RtspError, RtspResponse, RtspResult},
      screen::rx::ScreenReceiverSinkBox,
  };
-+use catplay_carplay_rx_gadget::{CarPlayServerSession, CarPlayServerSessionEventTx, CarPlaySessionIdentity};
-+use catplay_carplay_tx_gadget::NowPlayingShared;
++use catplay_carplay_rx_gadget::{CarPlayServerSession, CarPlayServerSessionEventTx, CarPlaySessionIdentity, RouteGuidanceTrial};
++use catplay_carplay_tx_gadget::{NowPlayingShared, RouteShared};
  use catplay_iap2_client::CsmSessionBox;
 +use catplay_mfi::MfiDeficeRef;
 +use log::info;
@@ -972,7 +986,7 @@ index 5f91163..10db20b 100644
  
  use crate::proxy_rpc::tx_adapter::TxAdapter;
  
-@@ -18,14 +24,30 @@ pub struct CarPlayRxSession {
+@@ -18,14 +27,37 @@ pub struct CarPlayRxSession {
      tx: Option<TxAdapter>,
      handle: Option<AirPlayReceiverHandleRef>,
      reject: bool,
@@ -984,8 +998,13 @@ index 5f91163..10db20b 100644
 +    ssid: String,
 +    /// Publishes merged now-playing snapshots / cover art to the car-facing TX session.
 +    np_tx: Option<watch::Sender<NowPlayingShared>>,
++    /// Same for route guidance.
++    route_tx: Option<watch::Sender<RouteShared>>,
  }
  
++/// Outlives the sessions: an iPhone that does not take route guidance is not offered it again.
++static ROUTE_TRIAL: LazyLock<Arc<RouteGuidanceTrial>> = LazyLock::new(Default::default);
++
  impl CarPlayRxSession {
 -    pub fn new(tx: TxAdapter) -> Self {
 +    pub fn new(
@@ -993,6 +1012,7 @@ index 5f91163..10db20b 100644
 +        mfi: Option<MfiDeficeRef>,
 +        ssid: String,
 +        np_tx: watch::Sender<NowPlayingShared>,
++        route_tx: watch::Sender<RouteShared>,
 +    ) -> Self {
          Self {
              tx: Some(tx),
@@ -1001,20 +1021,22 @@ index 5f91163..10db20b 100644
 +            mfi,
 +            ssid,
 +            np_tx: Some(np_tx),
++            route_tx: Some(route_tx),
          }
      }
  
-@@ -34,6 +56,9 @@ impl CarPlayRxSession {
+@@ -34,6 +66,10 @@ impl CarPlayRxSession {
              tx: None,
              handle: None,
              reject: true,
 +            mfi: None,
 +            ssid: String::new(),
 +            np_tx: None,
++            route_tx: None,
          }
      }
  
-@@ -91,7 +116,49 @@ impl AirPlayReceiverSink for CarPlayRxSession {
+@@ -91,7 +127,60 @@ impl AirPlayReceiverSink for CarPlayRxSession {
      }
  
      async fn open_iap2(&mut self) -> Option<CsmSessionBox> {
@@ -1032,6 +1054,7 @@ index 5f91163..10db20b 100644
 +        let identity = CarPlaySessionIdentity {
 +            is_usb_transport: false,
 +            wants_now_playing: true,
++            route_guidance: self.route_tx.is_some().then(|| ROUTE_TRIAL.clone()),
 +            wifi_ssid: Some(self.ssid.clone()),
 +            ..CarPlaySessionIdentity::default()
 +        };
@@ -1040,7 +1063,9 @@ index 5f91163..10db20b 100644
 +
 +        // Forward merged now-playing snapshots and cover art from the iPhone-facing session
 +        // to the car-facing TX session through the shared watch channel.
-+        if let Some(np_tx) = np_tx {
++        if let (Some(np_tx), Some(route_tx)) = (np_tx, self.route_tx.clone()) {
++            let mut route_session = 0;
++            route_tx.send_modify(|route| route_session = route.start_session());
 +            let mut np_session = 0;
 +            np_tx.send_modify(|state| np_session = state.start_session());
 +            tokio::spawn(async move {
@@ -1055,9 +1080,17 @@ index 5f91163..10db20b 100644
 +                        CarPlayServerSessionEventTx::CoverArtFailure => {
 +                            np_tx.send_modify(|state| state.set_cover(np_session, Vec::new()));
 +                        }
++                        CarPlayServerSessionEventTx::RouteGuidance(update) => {
++                            route_tx.send_modify(|route| route.on_update(route_session, update));
++                        }
++                        CarPlayServerSessionEventTx::RouteManeuver(maneuver) => {
++                            route_tx.send_modify(|route| route.on_maneuver(route_session, maneuver));
++                        }
 +                        _ => {}
 +                    }
 +                }
++                // The iPhone is gone: the car must not keep its route
++                route_tx.send_modify(|route| route.end_session(route_session));
 +            });
 +        }
 +
@@ -1065,6 +1098,259 @@ index 5f91163..10db20b 100644
      }
  
      async fn on_info(&mut self, info: &mut InfoMessageResponse) {
+@@ -163,3 +252,252 @@ impl Drop for CarPlayRxSession {
+         self.tx().on_drop();
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use catplay_carplay_tx_gadget::carplay_client_session::CarPlayClientSession;
++    use catplay_csm::{
++        decoder::{CsmPacketBox, CsmPacketId},
++        msg::*,
++    };
++    use catplay_iap2_client::{
++        CsmClientHandleRef, CsmFileTransferEvent, CsmRemote, CsmSession, CsmSessionResult,
++        tokio::{AsyncClient, AsyncClientStream},
++    };
++    use catplay_mfi::{MfiDevice, MfiResult};
++    use catplay_util::Reconcilable;
++    use std::sync::Mutex;
++    use tokio::{task::JoinHandle, time::sleep};
++
++    struct TestMfi;
++    impl MfiDevice for TestMfi {
++        fn read_certificate(&self) -> MfiResult<Vec<u8>> {
++            Ok(vec![1; 600])
++        }
++        fn generate_challenge_response(&self, _: &[u8]) -> MfiResult<Vec<u8>> {
++            Ok(vec![2; 64])
++        }
++    }
++
++    type Log = Arc<Mutex<Vec<CsmPacketBox>>>;
++
++    /// An iPhone with a track playing and a route in Waze.
++    struct Phone {
++        takes_route: bool,
++        track: &'static str,
++        log: Log,
++        handle: Arc<Mutex<Option<CsmClientHandleRef>>>,
++    }
++
++    fn waze(distance: u32) -> RouteGuidanceUpdate {
++        RouteGuidanceUpdate {
++            route_guidance_display_component_id: vec![0x0606],
++            route_guidance_state: Some(RouteGuidanceState::RouteSetARouteIsSet),
++            distance_remaining: Some(distance),
++            source_name: Some("Waze".into()),
++            source_supports_route_guidance: Some(false),
++            ..Default::default()
++        }
++    }
++
++    #[async_trait]
++    impl CsmSession for Phone {
++        async fn start(&mut self, handle: CsmClientHandleRef) -> CsmSessionResult<()> {
++            *self.handle.lock().unwrap() = Some(handle.clone());
++            handle.send(&StartIdentification {})
++        }
++        async fn on_file_event(&mut self, _: u8, _: CsmFileTransferEvent, _: CsmClientHandleRef) -> CsmSessionResult<()> {
++            Ok(())
++        }
++        async fn respond(&mut self, packet: CsmPacketBox, handle: CsmClientHandleRef) -> CsmSessionResult<()> {
++            if let Some(id) = packet.cast::<IdentificationInformation>() {
++                if id.wants_rx(RouteGuidanceUpdate::PACKET_ID) && !self.takes_route {
++                    handle.send(&IdentificationRejected {
++                        route_guidance_display_component: vec![catplay_csm::decoder::CsmFlag::Yes],
++                        ..Default::default()
++                    })?;
++                } else {
++                    handle.send(&IdentificationAccepted {})?;
++                    handle.send(&RequestAuthenticationCertificate::default())?;
++                }
++            }
++            if packet.cast::<AuthenticationCertificate>().is_some() {
++                handle.send(&RequestAuthenticationChallengeResponse {
++                    authentication_challenge: vec![3; 32].into(),
++                })?;
++            }
++            if packet.cast::<AuthenticationResponse>().is_some() {
++                handle.send(&AuthenticationSucceeded {})?;
++            }
++            if packet.cast::<StartNowPlayingUpdates>().is_some() {
++                handle.send(&NowPlayingUpdate {
++                    media_item_attributes: Some(NowPlayingUpdateMediaItemAttributes {
++                        media_item_title: Some(self.track.into()),
++                        ..Default::default()
++                    }),
++                    playback_attributes: None,
++                })?;
++            }
++            if packet.cast::<StartRouteGuidanceUpdates>().is_some() {
++                handle.send(&waze(900))?;
++            }
++            self.log.lock().unwrap().push(packet);
++            Ok(())
++        }
++    }
++
++    /// A NAC with feature 06.
++    struct Nac(Log);
++
++    #[async_trait]
++    impl CsmSession for Nac {
++        async fn start(&mut self, _: CsmClientHandleRef) -> CsmSessionResult<()> {
++            Ok(())
++        }
++        async fn on_file_event(&mut self, _: u8, _: CsmFileTransferEvent, _: CsmClientHandleRef) -> CsmSessionResult<()> {
++            Ok(())
++        }
++        async fn respond(&mut self, packet: CsmPacketBox, handle: CsmClientHandleRef) -> CsmSessionResult<()> {
++            if packet.cast::<StartIdentification>().is_some() {
++                handle.send(&IdentificationInformation {
++                    messages_sent_by_accessory: IdentificationInformation::pack_ids(&[0x5000, 0x5200, 0x5203]),
++                    messages_received_from_device: IdentificationInformation::pack_ids(&[0x5001, 0x5201, 0x5202]),
++                    route_guidance_display_component: vec![RouteGuidanceDisplayComponent {
++                        identifier: 0x0777,
++                        name: "NAC cluster".into(),
++                        ..Default::default()
++                    }],
++                    ..Default::default()
++                })?;
++            }
++            if packet.cast::<IdentificationAccepted>().is_some() {
++                handle.send(&StartNowPlayingUpdates::all())?;
++                handle.send(&StartRouteGuidanceUpdates {
++                    route_guidance_display_component_id: vec![0x0777],
++                    ..Default::default()
++                })?;
++            }
++            self.0.lock().unwrap().push(packet);
++            Ok(())
++        }
++    }
++
++    /// Joins two sessions with a real iAP2 link. The first one is the iPhone's end.
++    fn connect(phone: CsmSessionBox, accessory: CsmSessionBox) -> [JoinHandle<()>; 2] {
++        let (a, b) = tokio::io::duplex(65536);
++        [(true, phone, a), (false, accessory, b)].map(|(server, session, stream)| {
++            let (client, drain) = AsyncClient::new(server, CsmRemote::airplay(), session);
++            let mut stream = AsyncClientStream::new(client, drain, stream);
++            tokio::spawn(async move {
++                while stream.reconcile().await.is_ok() {
++                    stream.sleep().await;
++                }
++            })
++        })
++    }
++
++    async fn wait(what: &str, log: &Log, found: impl Fn(&[CsmPacketBox]) -> bool) {
++        for _ in 0..100 {
++            if found(&log.lock().unwrap()) {
++                return;
++            }
++            sleep(Duration::from_millis(50)).await;
++        }
++        panic!("{what}: {:?}", log.lock().unwrap());
++    }
++
++    fn title(packet: &CsmPacketBox) -> Option<&str> {
++        packet
++            .cast::<NowPlayingUpdate>()?
++            .media_item_attributes
++            .as_ref()?
++            .media_item_title
++            .as_deref()
++    }
++
++    /// From the iPhone to the car over two real links, with the code that joins them in the dongle.
++    #[tokio::test]
++    async fn route_and_track_reach_the_car_whatever_the_iphone_thinks_of_the_route() {
++        let np_tx = watch::channel(NowPlayingShared::default()).0;
++        let route_tx = watch::channel(RouteShared::default()).0;
++        let nac: Log = Default::default();
++        let car = CarPlayClientSession::new(np_tx.subscribe(), route_tx.subscribe());
++        let _car = connect(Box::new(car), Box::new(Nac(nac.clone())));
++
++        let plug = async |takes_route: bool, track: &'static str| {
++            let mut rx = CarPlayRxSession {
++                tx: None,
++                handle: None,
++                reject: false,
++                mfi: Some(Arc::new(TestMfi)),
++                ssid: "test".into(),
++                np_tx: Some(np_tx.clone()),
++                route_tx: Some(route_tx.clone()),
++            };
++            let session = rx.open_iap2().await.unwrap();
++            rx.reject = true; // no TX to shut down on drop
++            let (log, handle) = (Log::default(), Arc::default());
++            let phone = Phone { takes_route, track, log: log.clone(), handle: Arc::clone(&handle) };
++            (connect(Box::new(phone), session), log, handle)
++        };
++
++        let (link, phone, handle) = plug(true, "One").await;
++        wait("route asked", &phone, |log| log.iter().any(|p| p.cast::<StartRouteGuidanceUpdates>().is_some())).await;
++        wait("track in the car", &nac, |log| log.iter().any(|p| title(p) == Some("One"))).await;
++        wait("Waze in the car", &nac, |log| {
++            log.iter().filter_map(|p| p.cast::<RouteGuidanceUpdate>()).any(|u| {
++                u.source_name.as_deref() == Some("Waze")
++                    && u.distance_remaining == Some(900)
++                    && u.route_guidance_display_component_id == [0x0777]
++            })
++        })
++        .await;
++        let live = handle.lock().unwrap().clone().unwrap();
++        live.send(&waze(400)).unwrap();
++        wait("live update", &nac, |log| {
++            log.iter()
++                .filter_map(|p| p.cast::<RouteGuidanceUpdate>())
++                .any(|u| u.distance_remaining == Some(400))
++        })
++        .await;
++
++        // The iPhone goes away
++        for task in link {
++            task.abort();
++        }
++        wait("no route in the car", &nac, |log| {
++            log.iter().filter_map(|p| p.cast::<RouteGuidanceUpdate>()).next_back().is_some_and(|u| {
++                u.source_name.as_deref() == Some("")
++                    && u.route_guidance_state == Some(RouteGuidanceState::NoRouteSetARouteIsNotSet)
++            })
++        })
++        .await;
++
++        // It left too early to prove anything; start over with an iPhone that says no
++        ROUTE_TRIAL.reset();
++        nac.lock().unwrap().clear();
++        let (link, phone, _) = plug(false, "Two").await;
++        wait("track in spite of the rejection", &nac, |log| log.iter().any(|p| title(p) == Some("Two"))).await;
++        {
++            let log = phone.lock().unwrap();
++            let ids: Vec<_> = log.iter().filter_map(|p| p.cast::<IdentificationInformation>()).collect();
++            let route: Vec<_> = ids.iter().map(|id| id.wants_tx(0x5200)).collect();
++            assert_eq!(route, [true, false]);
++            assert!(log.iter().all(|p| p.cast::<StartRouteGuidanceUpdates>().is_none()));
++        }
++        assert!(link.iter().all(|task| !task.is_finished()), "the link survives the rejection");
++        for task in link {
++            task.abort();
++        }
++
++        // And the next time it is not even asked
++        nac.lock().unwrap().clear();
++        let (_link, phone, _) = plug(false, "Three").await;
++        wait("track again", &nac, |log| log.iter().any(|p| title(p) == Some("Three"))).await;
++        let log = phone.lock().unwrap();
++        let ids: Vec<_> = log.iter().filter_map(|p| p.cast::<IdentificationInformation>()).collect();
++        assert_eq!(ids.len(), 1);
++        assert!(!ids[0].wants_tx(0x5200));
++    }
++}
 diff --git a/c2a/catplay_c2a/tests/welcome_screen.rs b/c2a/catplay_c2a/tests/welcome_screen.rs
 new file mode 100755
 index 0000000..3bfe748
@@ -1525,10 +1811,188 @@ index f9e1815..437050c 100644
                  self.sink.set_avcc_config(config.clone()).await?;
                  self.config.replace(config);
 diff --git a/catplay_carplay_rx_gadget/src/iap2_session.rs b/catplay_carplay_rx_gadget/src/iap2_session.rs
-index ac1d9de..687b61f 100644
+index ac1d9de..e38693b 100644
 --- a/catplay_carplay_rx_gadget/src/iap2_session.rs
 +++ b/catplay_carplay_rx_gadget/src/iap2_session.rs
-@@ -178,23 +178,28 @@ impl CarPlayServerSession {
+@@ -1,4 +1,11 @@
+-use std::{fmt, time::Instant};
++use std::{
++    fmt,
++    sync::{
++        Arc,
++        atomic::{AtomicU8, Ordering},
++    },
++    time::{Duration, Instant},
++};
+ 
+ use async_trait::async_trait;
+ use catplay_iap2_client::{CsmClientHandleRef, CsmFileTransferEvent, CsmSession, CsmSessionResult, tokio::ClientSessionHelper};
+@@ -8,10 +15,63 @@ use log::{debug, info, warn};
+ use macaddr::MacAddr6;
+ 
+ use catplay_csm::{
+-    decoder::{CsmFlag, CsmPacketBox, CsmPacketId},
++    decoder::{CsmFlag, CsmPacketBox, CsmPacketId, CsmPacketUtil},
+     msg::*,
+ };
+ 
++/// Whether iPhones put up with our route guidance display component.
++///
++/// CarPlay matters more than route data: once an iPhone rejects the component, or hangs up on it, nobody is offered it
++/// again until the program restarts. Shared by consecutive sessions.
++#[derive(Debug, Default)]
++pub struct RouteGuidanceTrial(AtomicU8);
++
++impl RouteGuidanceTrial {
++    const UNTRIED: u8 = 0;
++    /// Offered to an iPhone that has not proven yet to be fine with it.
++    const OFFERED: u8 = 1;
++    const FINE: u8 = 2;
++    const REFUSED: u8 = 3;
++
++    /// Forgets everything, as after a restart.
++    pub fn reset(&self) {
++        self.0.store(Self::UNTRIED, Ordering::Relaxed);
++    }
++
++    fn may_offer(&self) -> bool {
++        matches!(self.0.load(Ordering::Relaxed), Self::UNTRIED | Self::FINE)
++    }
++
++    fn offered(&self) {
++        let _ = self
++            .0
++            .compare_exchange(Self::UNTRIED, Self::OFFERED, Ordering::Relaxed, Ordering::Relaxed);
++    }
++
++    fn fine(&self) {
++        self.0.store(Self::FINE, Ordering::Relaxed);
++    }
++
++    fn refuse(&self) {
++        self.0.store(Self::REFUSED, Ordering::Relaxed);
++    }
++
++    /// The session is over. Returns true if the iPhone went away instead of answering.
++    fn hung_up(&self) -> bool {
++        self.0
++            .compare_exchange(Self::OFFERED, Self::REFUSED, Ordering::Relaxed, Ordering::Relaxed)
++            .is_ok()
++    }
++}
++
++/// The only parts of route guidance that may appear in the log: no roads, no destinations.
++#[derive(Default, Clone, PartialEq)]
++struct RouteSource {
++    name: Option<String>,
++    supports_guidance: Option<bool>,
++    state: Option<RouteGuidanceState>,
++}
++
+ /// A CSM session to connect with iPhone's iAP2 over USB, Bluetooth(Wi-Fi details advertisement only), or AirPlay RTSP transports.
+ pub struct CarPlayServerSession {
+     mfi: Option<MfiDeficeRef>,
+@@ -28,6 +88,13 @@ pub struct CarPlayServerSession {
+ 
+     gps_sub: bool,
+ 
++    /// Our identification declares a route guidance display.
++    route_declared: bool,
++    route_requested: Option<Instant>,
++    route_source: RouteSource,
++    identified: bool,
++    authenticated: bool,
++
+     events_rx: mpsc::UnboundedReceiver<CarPlayServerSessionEventRx>,
+     events_tx: mpsc::UnboundedSender<CarPlayServerSessionEventTx>,
+ }
+@@ -59,6 +126,9 @@ pub struct CarPlaySessionIdentity {
+ 
+     /// Whether NowPlaying should be subscribed; useless for a temporary Bluetooth connection during CarPlay pairing.
+     pub wants_now_playing: bool,
++
++    /// Whether route guidance (with the name of the navigation app) should be subscribed. `None` if not.
++    pub route_guidance: Option<Arc<RouteGuidanceTrial>>,
+ }
+ 
+ impl Default for CarPlaySessionIdentity {
+@@ -80,6 +150,7 @@ impl Default for CarPlaySessionIdentity {
+             is_usb_transport: false,
+             has_gps: false,
+             wants_now_playing: false,
++            route_guidance: None,
+         }
+     }
+ }
+@@ -104,6 +175,10 @@ pub enum CarPlayServerSessionEventTx {
+     ///
+     /// Empty buffer may mean "no cover art available" or that it's being fetched from the internet and a real one will follow.
+     CoverArt(Vec<u8>),
++
++    /// Route guidance as sent by the iPhone, not merged.
++    RouteGuidance(RouteGuidanceUpdate),
++    RouteManeuver(RouteGuidanceManeuverInformation),
+ }
+ 
+ pub enum CarPlayServerSessionEventRx {
+@@ -154,6 +229,56 @@ impl fmt::Display for NowPlayingSummary {
+ }
+ 
+ impl CarPlayServerSession {
++    /// Same as the NAC with feature 06 declares on the cable.
++    const ROUTE_COMPONENT_ID: u16 = 0x0606;
++    /// An iPhone that is still here this long after our request is fine with it.
++    const ROUTE_TRIAL_TIME: Duration = Duration::from_secs(5);
++
++    /// Asks for route guidance once the iPhone has accepted both our identification and our authentication.
++    fn request_route_guidance(&mut self, handle: &CsmClientHandleRef) -> CsmSessionResult<()> {
++        if !self.route_declared || !self.identified || !self.authenticated || self.route_requested.is_some() {
++            return Ok(());
++        }
++        handle.send(&StartRouteGuidanceUpdates {
++            route_guidance_display_component_id: vec![Self::ROUTE_COMPONENT_ID],
++            source_name: CsmFlag::Yes,
++            source_supports_route_guidance: CsmFlag::Yes,
++            ..StartRouteGuidanceUpdates::default()
++        })?;
++        self.route_requested = Some(Instant::now());
++        info!("Route guidance requested from the iPhone");
++        Ok(())
++    }
++
++    fn settle_route_trial(&self) {
++        if let (Some(trial), Some(requested)) = (&self.identity.route_guidance, self.route_requested)
++            && self.route_declared
++            && requested.elapsed() >= Self::ROUTE_TRIAL_TIME
++        {
++            trial.fine();
++        }
++    }
++
++    fn on_route_guidance(&mut self, update: RouteGuidanceUpdate) {
++        let source = RouteSource {
++            name: update.source_name.clone().or_else(|| self.route_source.name.clone()),
++            supports_guidance: update
++                .source_supports_route_guidance
++                .or(self.route_source.supports_guidance),
++            state: update.state_after(self.route_source.state),
++        };
++        if source != self.route_source {
++            info!(
++                "Route guidance: source={:?} supports={:?} state={:?}",
++                source.name,
++                source.supports_guidance,
++                source.state.map(u8::from)
++            );
++            self.route_source = source;
++        }
++        self.publish(CarPlayServerSessionEventTx::RouteGuidance(update));
++    }
++
+     fn publish(&mut self, event: CarPlayServerSessionEventTx) {
+         let _ = self.events_tx.unbounded_send(event);
+     }
+@@ -178,23 +303,28 @@ impl CarPlayServerSession {
      }
  
      pub fn on_now_playing(&mut self, np: NowPlayingUpdate) {
@@ -1571,7 +2035,75 @@ index ac1d9de..687b61f 100644
              let latest = self.now_playing.as_mut().unwrap();
              latest.deep_merge(np);
              debug!("Now playing: {latest:?}");
-@@ -409,6 +414,12 @@ impl CarPlayServerSession {
+@@ -221,6 +351,11 @@ impl CarPlayServerSession {
+     ) {
+         let (events_tx0, events_rx0) = mpsc::unbounded();
+         let (events_tx1, events_rx1) = mpsc::unbounded();
++        let mut identity = identity;
++        if identity.route_guidance.as_ref().is_some_and(|trial| !trial.may_offer()) {
++            info!("Route guidance is off for this session");
++            identity.route_guidance = None;
++        }
+ 
+         (
+             Self {
+@@ -228,6 +363,11 @@ impl CarPlayServerSession {
+                 start: Instant::now(),
+                 id: Self::id(&identity),
+                 wifi: Self::wifi(&identity),
++                route_declared: identity.route_guidance.is_some(),
++                route_requested: None,
++                route_source: RouteSource::default(),
++                identified: false,
++                authenticated: false,
+                 identity,
+                 now_playing: None,
+                 now_playing_summary: NowPlayingSummary::default(),
+@@ -297,6 +437,11 @@ impl CarPlayServerSession {
+                 identity.wifi_ssid.is_some(),
+                 &[AccessoryWiFiConfigurationInformation::PACKET_ID][..],
+             ),
++            /* Illegal if route guidance display is not declared */
++            (
++                identity.route_guidance.is_some(),
++                &[StartRouteGuidanceUpdates::PACKET_ID, StopRouteGuidanceUpdates::PACKET_ID][..],
++            ),
+         ];
+ 
+         let wants_rx = [
+@@ -328,6 +473,11 @@ impl CarPlayServerSession {
+                 identity.wifi_ssid.is_some(),
+                 &[RequestAccessoryWiFiConfigurationInformation::PACKET_ID][..],
+             ),
++            /* Illegal if route guidance display is not declared */
++            (
++                identity.route_guidance.is_some(),
++                &[RouteGuidanceUpdate::PACKET_ID, RouteGuidanceManeuverInformation::PACKET_ID][..],
++            ),
+         ];
+ 
+         id.messages_sent_by_accessory = IdentificationInformation::pack_ids(&flatten_wants(&wants_tx));
+@@ -358,6 +508,19 @@ impl CarPlayServerSession {
+             });
+         }
+ 
++        if identity.route_guidance.is_some() {
++            id.route_guidance_display_component = vec![RouteGuidanceDisplayComponent {
++                identifier: Self::ROUTE_COMPONENT_ID,
++                name: "NAC cluster".into(),
++                max_current_road_name_length: Some(64),
++                max_destination_name_length: Some(64),
++                max_after_maneuver_road_name_length: Some(64),
++                max_maneuver_description_length: Some(64),
++                max_guidance_maneuver_storage_capacity: Some(8),
++                ..RouteGuidanceDisplayComponent::default()
++            }];
++        }
++
+         if let Some(ncm_iface) = identity.ncm_iface {
+             id.usb_host_transport_component = Some(USBHostTransportComponent {
+                 transport_component_identifier: 1001,
+@@ -409,6 +572,24 @@ impl CarPlayServerSession {
      }
  }
  
@@ -1581,10 +2113,22 @@ index ac1d9de..687b61f 100644
 +        .fold(0x811c_9dc5, |sum, byte| (sum ^ u32::from(*byte)).wrapping_mul(0x0100_0193))
 +}
 +
++impl Drop for CarPlayServerSession {
++    fn drop(&mut self) {
++        self.settle_route_trial();
++        if self.route_declared
++            && let Some(trial) = &self.identity.route_guidance
++            && trial.hung_up()
++        {
++            warn!("The iPhone left right after our route guidance display was offered; not offering it again");
++        }
++    }
++}
++
  #[async_trait]
  impl CsmSession for CarPlayServerSession {
      async fn start(&mut self, _handle: CsmClientHandleRef) -> CsmSessionResult<()> {
-@@ -416,6 +427,12 @@ impl CsmSession for CarPlayServerSession {
+@@ -416,6 +597,12 @@ impl CsmSession for CarPlayServerSession {
      }
  
      async fn on_file_event(&mut self, id: u8, ev: CsmFileTransferEvent, _handle: CsmClientHandleRef) -> CsmSessionResult<()> {
@@ -1597,7 +2141,7 @@ index ac1d9de..687b61f 100644
          if Some(id) != self.now_playing_next_cover_art {
              debug!("Ignored event for file transfer id {id}");
              return Ok(());
-@@ -427,6 +444,10 @@ impl CsmSession for CarPlayServerSession {
+@@ -427,6 +614,10 @@ impl CsmSession for CarPlayServerSession {
                  info!("New cover art with size {size}; took {:?}", Instant::now() - transfer_start);
                  self.publish(CarPlayServerSessionEventTx::CoverArt(data));
              }
@@ -1608,6 +2152,63 @@ index ac1d9de..687b61f 100644
              CsmFileTransferEvent::Cancelled => {
                  warn!("Cover art transfer was cancelled at file id {id}");
                  self.publish(CarPlayServerSessionEventTx::CoverArtFailure);
+@@ -450,6 +641,46 @@ impl CsmSession for CarPlayServerSession {
+             self.on_now_playing(np.clone());
+         }
+ 
++        self.settle_route_trial();
++
++        if let Some(update) = packet.cast::<RouteGuidanceUpdate>() {
++            self.on_route_guidance(update.clone());
++        }
++
++        if let Some(maneuver) = packet.cast::<RouteGuidanceManeuverInformation>() {
++            self.publish(CarPlayServerSessionEventTx::RouteManeuver(maneuver.clone()));
++        }
++
++        if packet.cast::<StartIdentification>().is_some()
++            && self.route_declared
++            && let Some(trial) = &self.identity.route_guidance
++        {
++            trial.offered();
++        }
++
++        if packet.cast::<IdentificationAccepted>().is_some() {
++            info!("Identification accepted by the iPhone; route guidance display: {}", self.route_declared);
++            self.identified = true;
++            self.request_route_guidance(&_handle)?;
++        }
++
++        // CarPlay comes first: identify again without the route guidance display instead of giving up
++        if let Some(rejected) = packet.cast::<IdentificationRejected>()
++            && self.route_declared
++        {
++            warn!(
++                "The iPhone rejected our identification ({}); retrying without the route guidance display",
++                rejected.reason()
++            );
++            if let Some(trial) = self.identity.route_guidance.take() {
++                trial.refuse();
++            }
++            self.route_declared = false;
++            self.id = Self::id(&self.identity);
++            _handle.send(&self.id)?;
++            return Ok(());
++        }
++
+         if let Some(start_location) = packet.cast::<StartLocationInformation>() {
+             self.gps_sub = true;
+             self.publish(CarPlayServerSessionEventTx::StartLocationInformation(start_location.clone()));
+@@ -474,6 +705,9 @@ impl CsmSession for CarPlayServerSession {
+             if self.identity.wants_now_playing {
+                 _handle.send(&StartNowPlayingUpdates::all())?;
+             }
++
++            self.authenticated = true;
++            self.request_route_guidance(&_handle)?;
+         }
+ 
+         if ClientSessionHelper::handle_auth(self.mfi.clone(), &packet, _handle.clone()).await? {
 diff --git a/catplay_carplay_rx_gadget/src/server_wireless.rs b/catplay_carplay_rx_gadget/src/server_wireless.rs
 index 7e3b26c..d25b754 100644
 --- a/catplay_carplay_rx_gadget/src/server_wireless.rs
@@ -1702,7 +2303,7 @@ index 7e3b26c..d25b754 100644
                                  }
                              }
 diff --git a/catplay_carplay_tx_gadget/src/carplay_client_session.rs b/catplay_carplay_tx_gadget/src/carplay_client_session.rs
-index 2c748d1..2d60536 100644
+index 2c748d1..de48d64 100644
 --- a/catplay_carplay_tx_gadget/src/carplay_client_session.rs
 +++ b/catplay_carplay_tx_gadget/src/carplay_client_session.rs
 @@ -1,12 +1,14 @@
@@ -1721,11 +2322,12 @@ index 2c748d1..2d60536 100644
  use catplay_lingo::{
      CommandKey, Iap1Message, lingo_0x0 as general,
      lingos::{LingoMessage, lingo_0x3 as display, lingo_0x4 as extended, lingo_0xa as audio},
-@@ -15,12 +17,35 @@ use catplay_lingo::{
+@@ -15,12 +17,40 @@ use catplay_lingo::{
  use catplay_mfi::{MfiVersion, detect_mfi_version};
  use log::{debug, warn};
  
 +use crate::now_playing::{CarNowPlaying, NowPlayingShared};
++use crate::route_guidance::{CarRoute, RouteShared};
 +
  #[derive(Default)]
  pub struct CarPlayClientSession {
@@ -1738,6 +2340,9 @@ index 2c748d1..2d60536 100644
 +    np_rx: Option<watch::Receiver<NowPlayingShared>>,
 +    /// What the car knows; nothing is pushed before it subscribes via StartNowPlayingUpdates.
 +    car_now_playing: Arc<Mutex<CarNowPlaying>>,
++    /// Same for route guidance: nothing is pushed before StartRouteGuidanceUpdates.
++    route_rx: Option<watch::Receiver<RouteShared>>,
++    car_route: Arc<Mutex<CarRoute>>,
 +    /// Ensures the background push task is spawned at most once per session.
 +    push_task_spawned: bool,
 +    /// Owns the background push task's lifetime: the task holds a Weak to this and exits
@@ -1748,17 +2353,18 @@ index 2c748d1..2d60536 100644
 +}
 +
 +impl CarPlayClientSession {
-+    /// Create a session wired to a now-playing source fed by the RX side.
-+    pub fn new(np_rx: watch::Receiver<NowPlayingShared>) -> Self {
++    /// Create a session wired to now-playing and route guidance sources fed by the RX side.
++    pub fn new(np_rx: watch::Receiver<NowPlayingShared>, route_rx: watch::Receiver<RouteShared>) -> Self {
 +        Self {
 +            np_rx: Some(np_rx),
++            route_rx: Some(route_rx),
 +            ..Default::default()
 +        }
 +    }
  }
  
  fn rejected_ids(declared: &[u16], unsupported: &[u16]) -> Option<CsmPacked<u16>> {
-@@ -34,7 +59,7 @@ fn rejected_ids(declared: &[u16], unsupported: &[u16]) -> Option<CsmPacked<u16>>
+@@ -34,7 +64,7 @@ fn rejected_ids(declared: &[u16], unsupported: &[u16]) -> Option<CsmPacked<u16>>
  
  impl CarPlayClientSession {
      pub fn send(&mut self, packet: &dyn AsCsmPacket, handle: &CsmClientHandleRef) -> CsmSessionResult<()> {
@@ -1767,7 +2373,7 @@ index 2c748d1..2d60536 100644
              "<- Outgoing packet @ {:?}: {:?}",
              Instant::now() - self.start.unwrap(),
              packet.as_csm()
-@@ -48,7 +73,8 @@ impl CarPlayClientSession {
+@@ -48,7 +78,8 @@ impl CarPlayClientSession {
          handle.send_lingo(outgoing)
      }
  
@@ -1777,7 +2383,7 @@ index 2c748d1..2d60536 100644
          let first_tx = handle.send_file_reserve();
          let next_tx = handle.send_file_reserve();
  
-@@ -164,9 +190,7 @@ impl CarPlayClientSession {
+@@ -164,9 +195,7 @@ impl CarPlayClientSession {
              handle.send_file(next_tx, FileTransferSetupMetaType::NowPlayingArtworkData.into(), &[], Vec::new());
          }
  
@@ -1788,7 +2394,7 @@ index 2c748d1..2d60536 100644
      }
  
      async fn handle_legacy_message(
-@@ -693,6 +717,21 @@ impl CsmSession for CarPlayClientSession {
+@@ -693,6 +722,21 @@ impl CsmSession for CarPlayClientSession {
              .await
      }
  
@@ -1810,7 +2416,7 @@ index 2c748d1..2d60536 100644
      async fn start(&mut self, _handle: CsmClientHandleRef) -> CsmSessionResult<()> {
          if self.start.is_none() {
              self.start.replace(Instant::now());
-@@ -701,6 +740,36 @@ impl CsmSession for CarPlayClientSession {
+@@ -701,6 +745,53 @@ impl CsmSession for CarPlayClientSession {
          if !_handle.is_downgrade() {
              self.send(&StartIdentification::default(), &_handle)?;
          }
@@ -1823,6 +2429,23 @@ index 2c748d1..2d60536 100644
 +            && let Some(np_rx) = self.np_rx.clone()
 +        {
 +            self.push_task_spawned = true;
++            if let Some(mut route_rx) = self.route_rx.clone() {
++                let handle = _handle.clone();
++                let car = self.car_route.clone();
++                let task_weak = Arc::downgrade(&self.task_owner);
++                tokio::spawn(async move {
++                    while route_rx.changed().await.is_ok() {
++                        if task_weak.upgrade().is_none() || handle.is_closed() {
++                            break;
++                        }
++                        let mut car = car.lock().unwrap();
++                        let now = route_rx.borrow_and_update().clone();
++                        if car.push(&handle, &now).is_err() {
++                            break;
++                        }
++                    }
++                });
++            }
 +            let handle = _handle.clone();
 +            let car = self.car_now_playing.clone();
 +            let task_weak = Arc::downgrade(&self.task_owner);
@@ -1847,7 +2470,7 @@ index 2c748d1..2d60536 100644
          Ok(())
      }
  
-@@ -708,7 +777,7 @@ impl CsmSession for CarPlayClientSession {
+@@ -708,7 +799,7 @@ impl CsmSession for CarPlayClientSession {
          if self.start.is_none() {
              self.start.replace(Instant::now());
          }
@@ -1856,7 +2479,7 @@ index 2c748d1..2d60536 100644
  
          if let Some(id) = IdentificationInformation::cast(&packet) {
              if id.wants_tx(CarPlayStartSession::PACKET_ID) {
-@@ -842,8 +911,15 @@ impl CsmSession for CarPlayClientSession {
+@@ -842,8 +933,27 @@ impl CsmSession for CarPlayClientSession {
          }
  
          if let Some(snpu) = packet.cast::<StartNowPlayingUpdates>() {
@@ -1871,11 +2494,23 @@ index 2c748d1..2d60536 100644
 +                let now = np_rx.borrow().clone();
 +                car.push(&_handle, &now)?;
 +            }
++        }
++
++        if let Some(request) = packet.cast::<StartRouteGuidanceUpdates>()
++            && let Some(route_rx) = &self.route_rx
++        {
++            let mut car = self.car_route.lock().unwrap();
++            let now = route_rx.borrow().clone();
++            car.subscribe(&_handle, request, &self.id, &now)?;
++        }
++
++        if let Some(request) = packet.cast::<StopRouteGuidanceUpdates>() {
++            self.car_route.lock().unwrap().unsubscribe(request);
          }
  
          if let Some(request) = packet.cast::<StartBluetoothConnectionUpdates>() {
 diff --git a/catplay_carplay_tx_gadget/src/client.rs b/catplay_carplay_tx_gadget/src/client.rs
-index 9316a03..0c78911 100644
+index 9316a03..1891926 100644
 --- a/catplay_carplay_tx_gadget/src/client.rs
 +++ b/catplay_carplay_tx_gadget/src/client.rs
 @@ -23,7 +23,8 @@ use catplay_util::{
@@ -1883,34 +2518,37 @@ index 9316a03..0c78911 100644
  use log::{debug, error, info, warn};
  
 -use crate::carplay_client_session::CarPlayClientSession;
-+use crate::{carplay_client_session::CarPlayClientSession, now_playing::NowPlayingShared};
++use crate::{carplay_client_session::CarPlayClientSession, now_playing::NowPlayingShared, route_guidance::RouteShared};
 +use tokio::sync::watch;
  
  /// CarPlay transmitter (iPhone)
  pub struct CarPlayUsbClientGadget {
-@@ -54,8 +55,11 @@ impl CarPlayUsbClientGadget {
+@@ -54,8 +55,12 @@ impl CarPlayUsbClientGadget {
          udc: Option<&str>,
          homekit: HomekitStorageRef,
          pinned: bool,
 +        np_rx: watch::Receiver<NowPlayingShared>,
++        route_rx: watch::Receiver<RouteShared>,
      ) -> GadgetResult<Reconciler<Self>> {
 -        let g = CarPlayPhoneGadget::new_with_csm(udc, iphone_instance, pinned, || CarPlayClientSession::default())?;
 +        let g = CarPlayPhoneGadget::new_with_csm(udc, iphone_instance, pinned, move || {
-+            CarPlayClientSession::new(np_rx.clone())
++            CarPlayClientSession::new(np_rx.clone(), route_rx.clone())
 +        })?;
          Ok(Reconciler::new(
              Self {
                  g,
 diff --git a/catplay_carplay_tx_gadget/src/lib.rs b/catplay_carplay_tx_gadget/src/lib.rs
-index 3f254a9..1419487 100644
+index 3f254a9..bf21b79 100644
 --- a/catplay_carplay_tx_gadget/src/lib.rs
 +++ b/catplay_carplay_tx_gadget/src/lib.rs
-@@ -1,2 +1,5 @@
+@@ -1,2 +1,7 @@
  pub mod carplay_client_session;
 +mod now_playing;
++mod route_guidance;
  pub mod client;
 +
 +pub use now_playing::NowPlayingShared;
++pub use route_guidance::RouteShared;
 diff --git a/catplay_carplay_tx_gadget/src/now_playing.rs b/catplay_carplay_tx_gadget/src/now_playing.rs
 new file mode 100755
 index 0000000..c222470
@@ -2440,6 +3078,885 @@ index 0000000..c222470
 +            assert_eq!(b.nac().title, title);
 +            assert_eq!(b.shown().unwrap(), title.as_bytes());
 +            assert!(b.nac().taken.len() <= 1, "leaked ids");
++        }
++    }
++}
+diff --git a/catplay_carplay_tx_gadget/src/route_guidance.rs b/catplay_carplay_tx_gadget/src/route_guidance.rs
+new file mode 100755
+index 0000000..45d6195
+--- /dev/null
++++ b/catplay_carplay_tx_gadget/src/route_guidance.rs
+@@ -0,0 +1,815 @@
++//! Route guidance on its way from the iPhone to the car.
++//!
++//! The car gets what an iPhone on the cable would send: the iPhone's own messages in their order, addressed to the
++//! car's display component. A car that asks in the middle of a route is first told where things stand. When the iPhone
++//! goes away the car is told that there is no route and no navigation app any more.
++//!
++//! Roads and destinations pass through here; keep them out of the log.
++
++use std::collections::VecDeque;
++use std::sync::Arc;
++
++use catplay_csm::{
++    decoder::{AsCsmPacket, CsmPacketId},
++    msg::*,
++};
++use catplay_iap2_client::{CsmClientHandleRef, CsmSessionResult};
++use log::info;
++
++enum RouteMessage {
++    Update(RouteGuidanceUpdate),
++    Maneuver(RouteGuidanceManeuverInformation),
++}
++
++/// Route guidance of the iPhone, shared with the car-facing session.
++#[derive(Clone, Default)]
++pub struct RouteShared {
++    session: u64,
++    /// Everything known about the current route.
++    merged: Option<RouteGuidanceUpdate>,
++    /// As many as we ask the iPhone for, latest last.
++    maneuvers: VecDeque<RouteGuidanceManeuverInformation>,
++    /// Latest messages for a car that is already following.
++    recent: VecDeque<Arc<RouteMessage>>,
++    /// Number of messages so far; `recent` ends with this one.
++    count: u64,
++}
++
++impl RouteShared {
++    /// A car falling further behind gets the whole state instead.
++    const MAX_RECENT: usize = 64;
++    const MAX_MANEUVERS: usize = 8;
++
++    /// Forgets the previous iPhone session. Calls made on behalf of an older session are ignored from now on.
++    pub fn start_session(&mut self) -> u64 {
++        self.reset();
++        self.session += 1;
++        self.session
++    }
++
++    /// The iPhone is gone.
++    pub fn end_session(&mut self, session: u64) {
++        if session == self.session {
++            self.reset();
++        }
++    }
++
++    pub fn on_update(&mut self, session: u64, update: RouteGuidanceUpdate) {
++        if session != self.session {
++            return;
++        }
++        let merged = self.merged.get_or_insert_default();
++        merged.deep_merge(update.clone());
++        if merged.route_guidance_state == Some(RouteGuidanceState::NoRouteSetARouteIsNotSet) {
++            // The rest belonged to the finished route
++            *merged = RouteGuidanceUpdate {
++                route_guidance_state: merged.route_guidance_state,
++                source_name: merged.source_name.take(),
++                source_supports_route_guidance: merged.source_supports_route_guidance,
++                ..RouteGuidanceUpdate::default()
++            };
++            self.maneuvers.clear();
++        }
++        self.add(RouteMessage::Update(update));
++    }
++
++    pub fn on_maneuver(&mut self, session: u64, maneuver: RouteGuidanceManeuverInformation) {
++        if session != self.session {
++            return;
++        }
++        self.maneuvers.retain(|known| known.index != maneuver.index);
++        if self.maneuvers.len() == Self::MAX_MANEUVERS {
++            self.maneuvers.pop_front();
++        }
++        self.maneuvers.push_back(maneuver.clone());
++        self.add(RouteMessage::Maneuver(maneuver));
++    }
++
++    fn reset(&mut self) {
++        self.maneuvers.clear();
++        if self.merged.take().is_some() {
++            self.add(RouteMessage::Update(RouteGuidanceUpdate {
++                route_guidance_state: Some(RouteGuidanceState::NoRouteSetARouteIsNotSet),
++                route_guidance_maneuver_total_count: Some(0),
++                source_name: Some("".into()),
++                source_supports_route_guidance: Some(false),
++                ..RouteGuidanceUpdate::default()
++            }));
++        }
++    }
++
++    fn add(&mut self, message: RouteMessage) {
++        if self.recent.len() == Self::MAX_RECENT {
++            self.recent.pop_front();
++        }
++        self.recent.push_back(Arc::new(message));
++        self.count += 1;
++    }
++}
++
++/// What the car asked for and has been told so far.
++#[derive(Default)]
++pub(crate) struct CarRoute {
++    /// The car's own display components to address; empty until it asks for route guidance.
++    components: Vec<u16>,
++    wants_updates: bool,
++    wants_maneuvers: bool,
++    sent: u64,
++    /// Name, support and state last told to the car, for the log.
++    source: (Option<String>, Option<bool>, Option<RouteGuidanceState>),
++}
++
++impl CarRoute {
++    /// The car asked for route guidance: tells it where things stand now.
++    pub fn subscribe(
++        &mut self,
++        handle: &CsmClientHandleRef,
++        request: &StartRouteGuidanceUpdates,
++        id: &IdentificationInformation,
++        now: &RouteShared,
++    ) -> CsmSessionResult<()> {
++        let mut components = request.route_guidance_display_component_id.clone();
++        if components.is_empty() {
++            components.extend(id.route_guidance_display_component.iter().map(|component| component.identifier));
++        }
++        info!("The car asks for route guidance for {components:04x?}, known: {}", now.merged.is_some());
++        *self = Self {
++            components,
++            wants_updates: id.wants_rx(RouteGuidanceUpdate::PACKET_ID),
++            wants_maneuvers: id.wants_rx(RouteGuidanceManeuverInformation::PACKET_ID),
++            ..Self::default()
++        };
++        self.send_all(handle, now)
++    }
++
++    pub fn unsubscribe(&mut self, request: &StopRouteGuidanceUpdates) {
++        let stopped = &request.route_guidance_display_component_id;
++        if stopped.is_empty() {
++            self.components.clear();
++        } else {
++            self.components.retain(|component| !stopped.contains(component));
++        }
++        info!("The car stops route guidance, left: {:04x?}", self.components);
++    }
++
++    /// Sends what is new since the last call. Returns `Err` only if the link is closed.
++    pub fn push(&mut self, handle: &CsmClientHandleRef, now: &RouteShared) -> CsmSessionResult<()> {
++        if self.components.is_empty() {
++            return Ok(());
++        }
++        let missing = now.count.saturating_sub(self.sent) as usize;
++        if missing > now.recent.len() {
++            return self.send_all(handle, now);
++        }
++        for message in now.recent.iter().skip(now.recent.len() - missing) {
++            match &**message {
++                RouteMessage::Update(update) => self.send_update(handle, update)?,
++                RouteMessage::Maneuver(maneuver) => self.send_maneuver(handle, maneuver)?,
++            }
++        }
++        self.sent = now.count;
++        Ok(())
++    }
++
++    fn send_all(&mut self, handle: &CsmClientHandleRef, now: &RouteShared) -> CsmSessionResult<()> {
++        self.sent = now.count;
++        let Some(merged) = &now.merged else {
++            // Overtaken by messages of an iPhone that has left since
++            return match now.recent.back().map(|message| &**message) {
++                Some(RouteMessage::Update(update)) if self.source != Default::default() => self.send_update(handle, update),
++                _ => Ok(()),
++            };
++        };
++        // The route first, then its maneuvers, and only then the one to show
++        let route = RouteGuidanceUpdate {
++            route_guidance_state: merged.route_guidance_state,
++            route_guidance_maneuver_total_count: merged.route_guidance_maneuver_total_count,
++            source_name: merged.source_name.clone(),
++            source_supports_route_guidance: merged.source_supports_route_guidance,
++            ..RouteGuidanceUpdate::default()
++        };
++        self.send_update(handle, &route)?;
++        if route == *merged && now.maneuvers.is_empty() {
++            return Ok(());
++        }
++        for maneuver in &now.maneuvers {
++            self.send_maneuver(handle, maneuver)?;
++        }
++        self.send_update(handle, merged)
++    }
++
++    fn send_update(&mut self, handle: &CsmClientHandleRef, update: &RouteGuidanceUpdate) -> CsmSessionResult<()> {
++        if !self.wants_updates || self.components.is_empty() {
++            return Ok(());
++        }
++        let update = RouteGuidanceUpdate {
++            route_guidance_display_component_id: self.components.clone(),
++            ..update.clone()
++        };
++        self.send(handle, &update)?;
++
++        let source = (
++            update.source_name.clone().or_else(|| self.source.0.clone()),
++            update.source_supports_route_guidance.or(self.source.1),
++            update.state_after(self.source.2),
++        );
++        if source != self.source {
++            info!(
++                "Route -> car: source={:?} supports={:?} state={:?}",
++                source.0,
++                source.1,
++                source.2.map(u8::from)
++            );
++            self.source = source;
++        }
++        Ok(())
++    }
++
++    fn send_maneuver(&self, handle: &CsmClientHandleRef, maneuver: &RouteGuidanceManeuverInformation) -> CsmSessionResult<()> {
++        if self.wants_maneuvers {
++            for &component in &self.components {
++                self.send(
++                    handle,
++                    &RouteGuidanceManeuverInformation {
++                        route_guidance_display_component_id: component,
++                        ..maneuver.clone()
++                    },
++                )?;
++            }
++        }
++        Ok(())
++    }
++
++    fn send(&self, handle: &CsmClientHandleRef, packet: &dyn AsCsmPacket) -> CsmSessionResult<()> {
++        handle.send(packet)
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::{NowPlayingShared, carplay_client_session::CarPlayClientSession};
++    use catplay_carplay_rx_gadget::{CarPlayServerSession, CarPlayServerSessionEventTx, CarPlaySessionIdentity, RouteGuidanceTrial};
++    use catplay_csm::decoder::{CsmFlag, CsmPacketBox, CsmPacketRegistry};
++    use catplay_iap2_client::{CsmClientHandle, CsmRemote, CsmSession, CsmSessionStatus};
++    use std::sync::Mutex;
++    use tokio::sync::watch;
++
++    /// Records what a session sends. Every message goes through its bytes, like on a real link.
++    struct Link(CsmRemote, Mutex<Vec<CsmPacketBox>>);
++
++    fn over_the_wire(packet: &dyn AsCsmPacket) -> CsmPacketBox {
++        let registry = CsmPacketRegistry::static_registry();
++        registry.decode(&registry.encode(packet).unwrap()).unwrap()
++    }
++
++    impl Link {
++        fn new() -> Arc<Self> {
++            Arc::new(Self(CsmRemote::usb_gadget(), Mutex::default()))
++        }
++        fn take(&self) -> Vec<CsmPacketBox> {
++            std::mem::take(&mut *self.1.lock().unwrap())
++        }
++        fn updates(&self) -> Vec<RouteGuidanceUpdate> {
++            self.take().iter().filter_map(|p| p.cast::<RouteGuidanceUpdate>().cloned()).collect()
++        }
++    }
++
++    impl CsmClientHandle for Link {
++        fn disconnect(&self) {}
++        fn is_server(&self) -> bool {
++            true
++        }
++        fn is_closed(&self) -> bool {
++            false
++        }
++        fn is_downgrade(&self) -> bool {
++            false
++        }
++        fn is_writable(&self) -> bool {
++            true
++        }
++        fn remote(&self) -> &CsmRemote {
++            &self.0
++        }
++        fn status(&self) -> CsmSessionStatus {
++            CsmSessionStatus::Writable
++        }
++        fn send(&self, packet: &dyn AsCsmPacket) -> CsmSessionResult<()> {
++            self.1.lock().unwrap().push(over_the_wire(packet));
++            Ok(())
++        }
++        fn send_all(&self, _: &[CsmPacketBox]) -> CsmSessionResult<()> {
++            Ok(())
++        }
++        fn send_file_reserve(&self) -> Option<u8> {
++            None
++        }
++        fn send_file(&self, _: u8, _: u16, _: &[u8], _: Vec<u8>) {}
++        fn send_file_cancel(&self, _: u8) {}
++    }
++
++    const NAC_COMPONENT: u16 = 0x0606;
++
++    fn nac_id(route: bool) -> IdentificationInformation {
++        let mut id = IdentificationInformation::default();
++        if route {
++            id.messages_sent_by_accessory = IdentificationInformation::pack_ids(&[0x5200, 0x5203]);
++            id.messages_received_from_device = IdentificationInformation::pack_ids(&[0x5201, 0x5202]);
++            id.route_guidance_display_component = vec![RouteGuidanceDisplayComponent {
++                identifier: NAC_COMPONENT,
++                name: "NAC cluster".into(),
++                ..Default::default()
++            }];
++        }
++        id
++    }
++
++    /// The NAC asks without any flags unless told otherwise.
++    fn nac_request() -> StartRouteGuidanceUpdates {
++        StartRouteGuidanceUpdates {
++            route_guidance_display_component_id: vec![NAC_COMPONENT],
++            ..Default::default()
++        }
++    }
++
++    fn update(state: RouteGuidanceState, source: Option<&str>) -> RouteGuidanceUpdate {
++        RouteGuidanceUpdate {
++            route_guidance_display_component_id: vec![1],
++            route_guidance_state: Some(state),
++            source_name: source.map(Into::into),
++            source_supports_route_guidance: source.map(|_| true),
++            ..Default::default()
++        }
++    }
++    const ON: RouteGuidanceState = RouteGuidanceState::RouteSetARouteIsSet;
++    const OFF: RouteGuidanceState = RouteGuidanceState::NoRouteSetARouteIsNotSet;
++
++    fn maneuver(index: u16) -> RouteGuidanceManeuverInformation {
++        RouteGuidanceManeuverInformation {
++            route_guidance_display_component_id: 1,
++            index,
++            ..Default::default()
++        }
++    }
++
++    struct Dongle {
++        route: watch::Sender<RouteShared>,
++        car: CarPlayClientSession,
++        nac: Arc<Link>,
++        // Keeps the source of the track alive
++        _track: watch::Sender<NowPlayingShared>,
++    }
++
++    impl Dongle {
++        async fn new(route_in_nac: bool) -> Self {
++            let track = watch::channel(NowPlayingShared::default()).0;
++            let route = watch::channel(RouteShared::default()).0;
++            let mut car = CarPlayClientSession::new(track.subscribe(), route.subscribe());
++            let nac = Link::new();
++            car.start(nac.clone()).await.unwrap();
++            car.respond(over_the_wire(&nac_id(route_in_nac)), nac.clone()).await.unwrap();
++            nac.take();
++            Self { route, car, nac, _track: track }
++        }
++        async fn from_nac(&mut self, packet: &dyn AsCsmPacket) {
++            self.car.respond(over_the_wire(packet), self.nac.clone()).await.unwrap();
++        }
++        fn change<T>(&self, f: impl FnOnce(&mut RouteShared) -> T) -> T {
++            let mut out = None;
++            self.route.send_modify(|route| out = Some(f(route)));
++            out.unwrap()
++        }
++    }
++
++    async fn settle() {
++        for _ in 0..20 {
++            tokio::task::yield_now().await;
++        }
++    }
++
++    #[tokio::test]
++    async fn nothing_reaches_a_car_that_did_not_ask() {
++        for route_in_nac in [false, true] {
++            let mut dongle = Dongle::new(route_in_nac).await;
++            let session = dongle.change(|r| r.start_session());
++            dongle.change(|r| r.on_update(session, update(ON, Some("Waze"))));
++            settle().await;
++            assert!(dongle.nac.take().is_empty());
++            if !route_in_nac {
++                // Asked without having declared that it understands the answers
++                dongle.from_nac(&nac_request()).await;
++                assert!(dongle.nac.take().is_empty());
++            }
++        }
++    }
++
++    #[tokio::test]
++    async fn car_asking_late_gets_the_whole_route_for_its_own_component() {
++        let mut dongle = Dongle::new(true).await;
++        let session = dongle.change(|r| r.start_session());
++        dongle.change(|r| {
++            r.on_update(session, update(ON, Some("Waze")));
++            r.on_maneuver(session, maneuver(0));
++            r.on_maneuver(session, maneuver(1));
++            r.on_update(
++                session,
++                RouteGuidanceUpdate {
++                    distance_remaining: Some(1200),
++                    route_guidance_maneuver_current_list: Some([1u16].as_slice().into()),
++                    ..Default::default()
++                },
++            );
++        });
++        settle().await;
++        dongle.from_nac(&nac_request()).await;
++
++        let sent = dongle.nac.take();
++        assert_eq!(sent.len(), 4);
++        let first = sent[0].cast::<RouteGuidanceUpdate>().unwrap();
++        assert_eq!(first.route_guidance_display_component_id, [NAC_COMPONENT]);
++        assert_eq!(first.source_name.as_deref(), Some("Waze"));
++        assert_eq!(first.route_guidance_state, Some(ON));
++        for (i, packet) in sent[1..3].iter().enumerate() {
++            let maneuver = packet.cast::<RouteGuidanceManeuverInformation>().unwrap();
++            assert_eq!((maneuver.route_guidance_display_component_id, maneuver.index), (NAC_COMPONENT, i as u16));
++        }
++        let last = sent[3].cast::<RouteGuidanceUpdate>().unwrap();
++        assert_eq!(last.distance_remaining, Some(1200));
++        assert_eq!(last.source_name.as_deref(), Some("Waze"));
++
++        // Nothing is repeated once the push task wakes up
++        settle().await;
++        assert!(dongle.nac.take().is_empty());
++    }
++
++    #[tokio::test]
++    async fn following_car_gets_the_messages_as_they_are_and_in_order() {
++        let mut dongle = Dongle::new(true).await;
++        dongle.from_nac(&nac_request()).await;
++        assert!(dongle.nac.take().is_empty(), "nothing is known yet");
++
++        let session = dongle.change(|r| r.start_session());
++        dongle.change(|r| r.on_update(session, update(ON, Some("Google Maps"))));
++        dongle.change(|r| r.on_maneuver(session, maneuver(0)));
++        dongle.change(|r| {
++            r.on_update(session, RouteGuidanceUpdate { distance_remaining: Some(5), ..Default::default() });
++        });
++        dongle.change(|r| r.on_update(session, update(ON, Some("Waze"))));
++        dongle.change(|r| r.on_update(session, update(OFF, None)));
++        settle().await;
++
++        let sent = dongle.nac.take();
++        assert_eq!(sent.len(), 5);
++        assert_eq!(sent[0].cast::<RouteGuidanceUpdate>().unwrap().source_name.as_deref(), Some("Google Maps"));
++        assert!(sent[1].cast::<RouteGuidanceManeuverInformation>().is_some());
++        let expected = RouteGuidanceUpdate {
++            route_guidance_display_component_id: vec![NAC_COMPONENT],
++            distance_remaining: Some(5),
++            ..Default::default()
++        };
++        assert_eq!(sent[2].cast::<RouteGuidanceUpdate>(), Some(&expected));
++        assert_eq!(sent[3].cast::<RouteGuidanceUpdate>().unwrap().source_name.as_deref(), Some("Waze"));
++        assert_eq!(sent[4].cast::<RouteGuidanceUpdate>().unwrap().route_guidance_state, Some(OFF));
++    }
++
++    #[tokio::test]
++    async fn car_is_told_when_the_iphone_goes_away() {
++        let mut dongle = Dongle::new(true).await;
++        dongle.from_nac(&nac_request()).await;
++        let first = dongle.change(|r| r.start_session());
++        dongle.change(|r| r.on_update(first, update(ON, Some("Waze"))));
++        settle().await;
++        dongle.nac.take();
++
++        dongle.change(|r| r.end_session(first));
++        dongle.change(|r| r.end_session(first));
++        settle().await;
++        let sent = dongle.nac.updates();
++        assert_eq!(sent.len(), 1);
++        assert_eq!(sent[0].route_guidance_state, Some(OFF));
++        assert_eq!(sent[0].source_name.as_deref(), Some(""));
++        assert_eq!(sent[0].source_supports_route_guidance, Some(false));
++
++        // A new iPhone session: leftovers of the old one change nothing
++        let second = dongle.change(|r| r.start_session());
++        dongle.change(|r| r.on_update(second, update(ON, Some("Maps"))));
++        dongle.change(|r| {
++            r.on_update(first, update(ON, Some("Waze")));
++            r.end_session(first);
++        });
++        settle().await;
++        let sent = dongle.nac.updates();
++        assert_eq!(sent.len(), 1);
++        assert_eq!(sent[0].source_name.as_deref(), Some("Maps"));
++    }
++
++    #[tokio::test]
++    async fn finished_route_leaves_no_roads_behind() {
++        let mut dongle = Dongle::new(true).await;
++        let session = dongle.change(|r| r.start_session());
++        dongle.change(|r| {
++            r.on_update(
++                session,
++                RouteGuidanceUpdate { destination_name: Some("secret".into()), ..update(ON, Some("Waze")) },
++            );
++            r.on_maneuver(session, maneuver(0));
++            r.on_update(session, update(OFF, None));
++        });
++        dongle.from_nac(&nac_request()).await;
++        let sent = dongle.nac.take();
++        assert_eq!(sent.len(), 1);
++        let update = sent[0].cast::<RouteGuidanceUpdate>().unwrap();
++        assert_eq!((update.route_guidance_state, update.destination_name.as_ref()), (Some(OFF), None));
++        assert_eq!(update.source_name.as_deref(), Some("Waze"));
++    }
++
++    #[tokio::test]
++    async fn burst_ends_with_the_right_state_and_stop_stops() {
++        let mut dongle = Dongle::new(true).await;
++        dongle.from_nac(&nac_request()).await;
++        let session = dongle.change(|r| r.start_session());
++        dongle.change(|r| {
++            r.on_update(session, update(ON, Some("Waze")));
++            for i in 0..100 {
++                r.on_update(session, RouteGuidanceUpdate { distance_remaining: Some(100 - i), ..Default::default() });
++            }
++        });
++        settle().await;
++        let sent = dongle.nac.updates();
++        assert_eq!(sent.len(), 2);
++        assert_eq!(sent[1].distance_remaining, Some(1));
++        assert_eq!(sent[1].source_name.as_deref(), Some("Waze"));
++
++        // Lost everything, the end of the session included
++        dongle.change(|r| {
++            for _ in 0..100 {
++                r.on_update(session, update(ON, None));
++            }
++            r.end_session(session);
++        });
++        settle().await;
++        assert_eq!(dongle.nac.updates().last().unwrap().source_name.as_deref(), Some(""));
++
++        dongle.from_nac(&StopRouteGuidanceUpdates::default()).await;
++        let session = dongle.change(|r| r.start_session());
++        dongle.change(|r| r.on_update(session, update(ON, Some("Waze"))));
++        settle().await;
++        assert!(dongle.nac.take().is_empty());
++    }
++
++    /// As recorded in the car on 2026-12-28.
++    fn waze_start() -> RouteGuidanceUpdate {
++        RouteGuidanceUpdate {
++            route_guidance_display_component_id: vec![0x0606],
++            source_name: Some("Waze".into()),
++            source_supports_route_guidance: Some(false),
++            ..Default::default()
++        }
++    }
++    fn waze_end() -> RouteGuidanceUpdate {
++        RouteGuidanceUpdate {
++            route_guidance_display_component_id: vec![0x0606],
++            route_guidance_state: Some(OFF),
++            ..Default::default()
++        }
++    }
++
++    #[tokio::test]
++    async fn waze_is_on_again_after_its_first_route() {
++        // A car that follows gets the very same messages
++        let mut dongle = Dongle::new(true).await;
++        dongle.from_nac(&nac_request()).await;
++        let session = dongle.change(|r| r.start_session());
++        let drive = [waze_start(), waze_end(), waze_start(), waze_end(), waze_start()];
++        for update in &drive {
++            dongle.change(|r| r.on_update(session, update.clone()));
++        }
++        settle().await;
++        assert_eq!(dongle.nac.updates(), drive);
++
++        // A car that asks now must hear about Waze, but not that there is no route
++        dongle.from_nac(&nac_request()).await;
++        assert_eq!(dongle.nac.updates(), [waze_start()]);
++
++        // And between the routes that there is none
++        dongle.change(|r| r.on_update(session, waze_end()));
++        settle().await;
++        dongle.nac.take();
++        dongle.from_nac(&nac_request()).await;
++        let sent = dongle.nac.updates();
++        assert_eq!(sent.len(), 1);
++        assert_eq!((sent[0].route_guidance_state, sent[0].source_name.as_deref()), (Some(OFF), Some("Waze")));
++
++        // The iPhone leaves during a route, and the car learns it even if it has missed the message itself
++        dongle.change(|r| r.on_update(session, waze_start()));
++        settle().await;
++        dongle.nac.take();
++        dongle.change(|r| {
++            for _ in 0..100 {
++                r.on_update(session, waze_start());
++            }
++            r.end_session(session);
++        });
++        settle().await;
++        let sent = dongle.nac.updates();
++        assert_eq!((sent.len(), sent[0].source_name.as_deref(), sent[0].route_guidance_state), (1, Some(""), Some(OFF)));
++    }
++
++    #[tokio::test]
++    async fn google_maps_restarts_its_route_within_half_a_second() {
++        let google = |state, list: Option<&[u16]>| RouteGuidanceUpdate {
++            route_guidance_display_component_id: vec![0x0606],
++            route_guidance_state: Some(state),
++            route_guidance_maneuver_current_list: list.map(Into::into),
++            source_name: Some("Google Maps".into()),
++            source_supports_route_guidance: Some(true),
++            ..Default::default()
++        };
++        let loading = RouteGuidanceState::LoadingRetrievingRoutingInformation;
++        let mut drive: Vec<Result<RouteGuidanceUpdate, u16>> = vec![
++            Ok(waze_end()),
++            Ok(google(loading, None)),
++            Ok(google(OFF, None)),
++            Ok(google(loading, None)),
++            Ok(google(ON, Some(&[]))),
++        ];
++        drive.extend((0..8).map(Err));
++        drive.extend([Ok(google(ON, Some(&[1]))), Ok(google(OFF, None)), Ok(waze_end()), Ok(google(loading, None))]);
++        drive.extend((0..8).map(Err));
++        let mut last = google(ON, None);
++        last.source_name = None;
++        drive.push(Ok(last));
++        // Farther along the route the iPhone goes on with the ninth and the tenth
++        drive.extend([Err(8), Err(9)]);
++
++        let mut dongle = Dongle::new(true).await;
++        dongle.from_nac(&nac_request()).await;
++        let session = dongle.change(|r| r.start_session());
++        for message in &drive {
++            dongle.change(|r| match message {
++                Ok(update) => r.on_update(session, update.clone()),
++                Err(index) => r.on_maneuver(session, maneuver(*index)),
++            });
++        }
++        settle().await;
++        let sent: Vec<_> = dongle
++            .nac
++            .take()
++            .iter()
++            .map(|p| match p.cast::<RouteGuidanceUpdate>() {
++                Some(update) => Ok(update.clone()),
++                None => Err(p.cast::<RouteGuidanceManeuverInformation>().unwrap().index),
++            })
++            .collect();
++        assert_eq!(sent, drive);
++
++        // A car that asks now: the route is on, with the maneuvers ahead
++        dongle.from_nac(&nac_request()).await;
++        let sent = dongle.nac.take();
++        let first = sent[0].cast::<RouteGuidanceUpdate>().unwrap();
++        assert_eq!((first.source_name.as_deref(), first.route_guidance_state), (Some("Google Maps"), Some(ON)));
++        let indexes: Vec<_> = sent
++            .iter()
++            .filter_map(|p| p.cast::<RouteGuidanceManeuverInformation>())
++            .map(|m| m.index)
++            .collect();
++        assert_eq!(indexes, [2, 3, 4, 5, 6, 7, 8, 9]);
++    }
++
++    // The iPhone side
++
++    fn identity(trial: &Arc<RouteGuidanceTrial>) -> CarPlaySessionIdentity {
++        CarPlaySessionIdentity {
++            wants_now_playing: true,
++            wifi_ssid: Some("test".into()),
++            route_guidance: Some(trial.clone()),
++            ..Default::default()
++        }
++    }
++
++    async fn say(session: &mut CarPlayServerSession, iphone: &Arc<Link>, packet: &dyn AsCsmPacket) -> Vec<CsmPacketBox> {
++        session.respond(over_the_wire(packet), iphone.clone()).await.unwrap();
++        iphone.take()
++    }
++
++    fn has_route(id: &CsmPacketBox) -> bool {
++        let id = id.cast::<IdentificationInformation>().unwrap();
++        let found = [
++            id.wants_tx(0x5200),
++            id.wants_tx(0x5203),
++            id.wants_rx(0x5201),
++            id.wants_rx(0x5202),
++            !id.route_guidance_display_component.is_empty(),
++        ];
++        assert!(found.iter().all(|x| *x == found[0]), "{found:?}");
++        found[0]
++    }
++
++    #[tokio::test]
++    async fn iphone_is_asked_once_it_accepted_both_id_and_authentication() {
++        for id_first in [true, false] {
++            let trial = Arc::default();
++            let iphone = Link::new();
++            let (mut session, _tx, mut events) = CarPlayServerSession::new(None, identity(&trial));
++            let steps: [&dyn AsCsmPacket; 2] = if id_first {
++                [&IdentificationAccepted {}, &AuthenticationSucceeded {}]
++            } else {
++                [&AuthenticationSucceeded {}, &IdentificationAccepted {}]
++            };
++            let id = say(&mut session, &iphone, &StartIdentification {}).await;
++            assert!(has_route(&id[0]));
++            let mut sent = say(&mut session, &iphone, steps[0]).await;
++            assert!(sent.iter().all(|p| p.cast::<StartRouteGuidanceUpdates>().is_none()));
++            sent.extend(say(&mut session, &iphone, steps[1]).await);
++            assert_eq!(sent.iter().filter(|p| p.cast::<StartNowPlayingUpdates>().is_some()).count(), 1);
++            let asked: Vec<_> = sent.iter().filter_map(|p| p.cast::<StartRouteGuidanceUpdates>()).collect();
++            assert_eq!(asked.len(), 1);
++            assert_eq!((asked[0].source_name, asked[0].source_supports_route_guidance), (CsmFlag::Yes, CsmFlag::Yes));
++            assert_eq!(asked[0].route_guidance_display_component_id, [0x0606]);
++
++            say(&mut session, &iphone, &update(ON, Some("Waze"))).await;
++            let Ok(Some(CarPlayServerSessionEventTx::RouteGuidance(got))) = events.try_next() else {
++                panic!("no route event")
++            };
++            assert_eq!(got.source_name.as_deref(), Some("Waze"));
++        }
++    }
++
++    #[tokio::test]
++    async fn rejected_iphone_gets_the_old_identification_and_a_working_track() {
++        let trial = Arc::default();
++        let iphone = Link::new();
++        let (mut session, _tx, _events) = CarPlayServerSession::new(None, identity(&trial));
++        assert!(has_route(&say(&mut session, &iphone, &StartIdentification {}).await[0]));
++
++        let rejected = IdentificationRejected {
++            route_guidance_display_component: vec![CsmFlag::Yes],
++            ..Default::default()
++        };
++        let again = say(&mut session, &iphone, &rejected).await;
++        assert_eq!(again.len(), 1);
++        assert!(!has_route(&again[0]));
++        // Exactly what the dongle sent before route guidance existed
++        let plain = CarPlayServerSession::id(&CarPlaySessionIdentity { route_guidance: None, ..identity(&trial) });
++        assert_eq!(again[0].cast::<IdentificationInformation>(), over_the_wire(&plain).cast());
++
++        let mut sent = say(&mut session, &iphone, &IdentificationAccepted {}).await;
++        sent.extend(say(&mut session, &iphone, &AuthenticationSucceeded {}).await);
++        assert!(sent.iter().any(|p| p.cast::<StartNowPlayingUpdates>().is_some()));
++        assert!(sent.iter().all(|p| p.cast::<StartRouteGuidanceUpdates>().is_none()));
++
++        // A second rejection has nothing to do with the route: fail as before
++        assert!(session.respond(over_the_wire(&rejected), iphone.clone()).await.is_err());
++        drop(session);
++        let (mut next, _tx, _events) = CarPlayServerSession::new(None, identity(&trial));
++        assert!(!has_route(&say(&mut next, &iphone, &StartIdentification {}).await[0]));
++    }
++
++    #[tokio::test]
++    async fn iphone_that_hangs_up_is_not_offered_the_route_again() {
++        for asked in [false, true] {
++            let trial = Arc::default();
++            let iphone = Link::new();
++            let (mut session, _tx, _events) = CarPlayServerSession::new(None, identity(&trial));
++            say(&mut session, &iphone, &StartIdentification {}).await;
++            if asked {
++                say(&mut session, &iphone, &IdentificationAccepted {}).await;
++                say(&mut session, &iphone, &AuthenticationSucceeded {}).await;
++            }
++            drop(session);
++            let (mut next, _tx, _events) = CarPlayServerSession::new(None, identity(&trial));
++            assert!(!has_route(&say(&mut next, &iphone, &StartIdentification {}).await[0]));
++        }
++        // Gone before we said anything: the route is not to blame
++        let trial = Arc::default();
++        let iphone = Link::new();
++        drop(CarPlayServerSession::new(None, identity(&trial)));
++        let (mut next, _tx, _events) = CarPlayServerSession::new(None, identity(&trial));
++        assert!(has_route(&say(&mut next, &iphone, &StartIdentification {}).await[0]));
++    }
++
++    #[tokio::test]
++    async fn iphone_that_stayed_is_offered_the_route_every_time() {
++        let trial = Arc::default();
++        let iphone = Link::new();
++        let (mut session, _tx, _events) = CarPlayServerSession::new(None, identity(&trial));
++        for packet in [&StartIdentification {} as &dyn AsCsmPacket, &IdentificationAccepted {}, &AuthenticationSucceeded {}] {
++            say(&mut session, &iphone, packet).await;
++        }
++        std::thread::sleep(std::time::Duration::from_millis(5100));
++        drop(session);
++        for _ in 0..3 {
++            // Short sessions do not matter any more
++            let (mut next, _tx, _events) = CarPlayServerSession::new(None, identity(&trial));
++            assert!(has_route(&say(&mut next, &iphone, &StartIdentification {}).await[0]));
++        }
++    }
++
++    #[test]
++    fn sessions_without_route_guidance_identify_as_before() {
++        // The Bluetooth session and everybody else
++        let id = CarPlayServerSession::id(&CarPlaySessionIdentity::default());
++        assert!(!has_route(&over_the_wire(&id)));
++    }
++}
+diff --git a/core/catplay_csm/src/msg/iap2_ext.rs b/core/catplay_csm/src/msg/iap2_ext.rs
+index 699ccb5..4a20997 100644
+--- a/core/catplay_csm/src/msg/iap2_ext.rs
++++ b/core/catplay_csm/src/msg/iap2_ext.rs
+@@ -277,3 +277,53 @@ fn merge_playback_attributes(current: &mut NowPlayingUpdatePlaybackAttributes, u
+         current.playback_queue_list_content_transfer = CsmFlag::Yes;
+     }
+ }
++
++impl RouteGuidanceUpdate {
++    /// State of the route after this message. `None` if unknown.
++    ///
++    /// Waze starts a route with its name alone and ends it with "no route" alone. So a name without a state is a
++    /// start: the state known before belongs to the previous route.
++    pub fn state_after(&self, before: Option<RouteGuidanceState>) -> Option<RouteGuidanceState> {
++        match (self.route_guidance_state, &self.source_name) {
++            (None, Some(_)) => None,
++            (None, None) => before,
++            (state, _) => state,
++        }
++    }
++
++    /// Fields absent from `update` keep their value, except for the state: see `state_after`.
++    pub fn deep_merge(&mut self, update: Self) {
++        self.route_guidance_state = update.state_after(self.route_guidance_state);
++        merge_some_fields!(
++            self,
++            update,
++            maneuver_state,
++            current_road_name,
++            destination_name,
++            estimated_time_of_arrival,
++            time_remaining_to_destination,
++            distance_remaining,
++            distance_remaining_display_string,
++            distance_remaining_display_units,
++            distance_remaining_to_next_maneuver,
++            distance_remaining_to_next_maneuver_display_string,
++            distance_remaining_to_next_maneuver_display_units,
++            route_guidance_maneuver_current_list,
++            route_guidance_maneuver_total_count,
++            route_guidance_visible_in_app,
++            lane_guidance_current_index,
++            lane_guidance_total_count,
++            present_lane_guidance,
++            source_name,
++            source_supports_route_guidance,
++            destination_time_zone_offset_minutes,
++            destination_charging_info,
++            arrival_battery_level,
++            departure_battery_level,
++            completed_trip_battery_level,
++        );
++        if !update.charging_station_info_group.is_empty() {
++            self.charging_station_info_group = update.charging_station_info_group;
 +        }
 +    }
 +}

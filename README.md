@@ -81,6 +81,9 @@ Works:
 - Status LED driven (cyan) in normal operation.
 - USB FEL recovery by holding the dongle's button at power-on, as long as this firmware boots.
 - Track title, artist, album and cover on the head unit and the cluster.
+- Route data from the iPhone: the name of the navigation app, the route and its maneuvers
+  reach the head unit. Checked with Waze, Google Maps, Apple Maps and Yandex Navigator.
+  Waze gives only its name and the start and end of the route, no maneuvers.
 - The iPhone reconnects by itself after power-up, and pairs without a code (the head unit
   does not show the dongle's screen until the user asks for it, so a code could not be seen).
 - Pairing and logs survive a power cut.
@@ -90,6 +93,7 @@ Known limits:
 
 - For some tracks the iPhone first sends a placeholder cover and the real one about 10 s
   later. The dongle forwards what it gets.
+- Route data: arrival and a reconnect in the middle of a route are not tested.
 - After flashing, unplug the dongle for a few seconds: Bluetooth does not come up after a
   warm restart.
 - Tested with one car (Peugeot 508, NAC 44.06) and one iPhone.
@@ -139,6 +143,9 @@ Changes to the program (see `catplay.patch`):
   transfer id, because the NAC caches covers by id.
 - An offered cover is answered with Pause and accepted 0.2 s later, as the NAC itself does
   (`CATPLAY_COVER_HOLD_MS` changes the delay).
+- Route data: the dongle asks the iPhone for it and passes it on to a car that asks. A car
+  that asks in the middle of a route gets the current state first. If the iPhone does not
+  accept the request, the dongle connects again without it. Roads and destinations are not logged.
 - Bluetooth: code-free pairing, automatic reconnect, and pairing again when the iPhone has
   forgotten the dongle.
 - The dongle asks the head unit for the screen when it is plugged in, and shows a start picture.
