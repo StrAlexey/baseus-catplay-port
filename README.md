@@ -56,6 +56,8 @@ control, so its config file differs in one bit. The LED is green: all three colo
 like on the Baseus, give a bright white here. To pick another colour, change `0 1 0`
 (red, green, blue) in `boot_ultra.rs`.
 
+All boards use a red background in debug builds and a black background in release builds.
+
 Build it like the Baseus, with the other machine name:
 
 ```sh
