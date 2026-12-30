@@ -15,7 +15,7 @@
  * BT enable    PH14                       PD20
  * BT UART2     PE12/PE13, no RTS/CTS      PE10-PE13
  * MFi          I2C1, PE8/PE9, 0x10        I2C3, PH13/PH14, 0x10
- * LED          PH11, PE7, PH0             PA6, PA7, PA8
+ * LED (R,G,B)  PE7, PH11, PH0             PA6, PA7, PA8
  * Button       none                       ADC channel 0
  *
  * PE10 and PE11 (RTS/CTS of the Bluetooth UART on the Baseus) are plain outputs
@@ -108,13 +108,13 @@
 	/delete-property/ uart-has-rtscts;
 };
 
-/* The stock firmware drives these by PWM 4, 7, 0. Colours and polarity are a guess. */
+/* The stock firmware drives these by PWM 4, 7, 0. Colours checked on the board by semitop7. */
 &led_r {
-	gpios = <&pio 7 11 GPIO_ACTIVE_LOW>;	/* PH11 */
+	gpios = <&pio 4 7 GPIO_ACTIVE_LOW>;	/* PE7 */
 };
 
 &led_g {
-	gpios = <&pio 4 7 GPIO_ACTIVE_LOW>;	/* PE7 */
+	gpios = <&pio 7 11 GPIO_ACTIVE_LOW>;	/* PH11 */
 };
 
 &led_b {

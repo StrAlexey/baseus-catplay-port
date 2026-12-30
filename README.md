@@ -32,9 +32,10 @@ able to. The second screen still needs feature `06` on the NAC.
 
 ## HW301 (this branch)
 
-This branch adds a second board, the SmartBox HW301 (board RSY03 V1.0). **It builds, but
-nobody has run it on a real HW301 yet.** Expect the first flash to need fixes, and use a
-dongle you can lose.
+This branch adds a second board, the SmartBox HW301 (board RSY03 V1.0). It runs on a
+real HW301: [semitop7](https://github.com/StrAlexey/baseus-catplay-port/issues/1) built it,
+flashed it and tried it in the car. I don't have this dongle, so my own images are only checked
+on the PC.
 
 The board is close to the Baseus: same SoC family, same RAM settings, same radio, 16 MiB of
 flash. The wiring is different, and comes from the device tree and logs of its stock firmware:
@@ -46,13 +47,14 @@ flash. The wiring is different, and comes from the device tree and logs of its s
 | Bluetooth enable | PH14 | PD20 |
 | Bluetooth UART2 | PE12/PE13, no RTS/CTS | PE10-PE13 |
 | MFi chip | I2C1, PE8/PE9 | I2C3, PH13/PH14 |
-| LED | PH11, PE7, PH0 | PA6, PA7, PA8 |
+| LED (red, green, blue) | PE7, PH11, PH0 | PA6, PA7, PA8 |
 | Button | none | ADC channel 0 |
 
 PE10 and PE11 are held low, as the stock kernel does. The flash is read over two lines instead
 of four, because the kernel cannot switch this chip to four. Bluetooth runs without flow
-control, so its config file differs in one bit. Not known yet: which LED pin is which colour,
-and whether they are active low.
+control, so its config file differs in one bit. The LED is green: all three colours at once,
+like on the Baseus, give a bright white here. To pick another colour, change `0 1 0`
+(red, green, blue) in `boot_ultra.rs`.
 
 Build it like the Baseus, with the other machine name:
 
@@ -131,7 +133,8 @@ Edited upstream files (see `port.patch`):
 - `carlinkit-otalib` recipe + `boot_ultra.rs` / `mod.rs` — status LED in normal mode and
   the button-to-FEL hook.
 - `sunxi-dtb` recipe — register the device trees of both boards.
-- `boot_platform.rs` — the button check runs only on the Baseus, the HW301 has no button.
+- `boot_platform.rs` — the button check runs only on the Baseus, the HW301 has no button;
+  the HW301 gets its own LED colour.
 - `c2a-firmware-rtl8733bs.bb` — switches Bluetooth flow control off for the HW301.
 - `linux-sunxi` recipe — add the SPI flash fix. `/persist` is JFFS2 with 64 KiB blocks.
 - `hostapd_templates.rs` / `hostapd_boot.rs` — the 40 MHz channel and its fallback.
