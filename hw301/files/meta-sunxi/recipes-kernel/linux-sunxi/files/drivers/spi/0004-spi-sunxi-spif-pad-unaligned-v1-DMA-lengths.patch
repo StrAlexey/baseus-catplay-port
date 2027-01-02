@@ -1,0 +1,128 @@
+Subject: [PATCH] spi: sunxi-spif: pad v1 DMA lengths to whole FIFO words
+
+A v1 DMA whose length is not word aligned never raises DMA_DONE. The
+transfer times out, the controller stays stuck and every later flash access,
+including the root filesystem, fails until the watchdog resets the board.
+JFFS2 triggers this with a 14-byte read at mount and a 10-byte page program.
+
+Round up RX lengths, and pad NOR page programs with 0xff, in the bounce
+buffer.
+
+Upstream-Status: Pending
+---
+--- a/drivers/spi/spi-sunxi-spif.c
++++ b/drivers/spi/spi-sunxi-spif.c
+@@ -15,6 +15,7 @@
+ #include <linux/iopoll.h>
+ #include <linux/jiffies.h>
+ #include <linux/module.h>
++#include <linux/mtd/spi-nor.h>
+ #include <linux/mutex.h>
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
+@@ -113,6 +114,7 @@
+ 
+ #define SPIF_MAX_DATA			4096
+ #define SPIF_V1_MIN_DMA_RX		8
++#define SPIF_V1_DMA_LEN_ALIGN		8
+ #define SPIF_DEFAULT_MAX_FREQUENCY	25000000
+ #define SPIF_TIMEOUT_US			1000000
+ 
+@@ -362,7 +364,46 @@
+ 	return 0;
+ }
+ 
+-static bool sunxi_spif_can_dma_direct(const struct spi_mem_op *op)
++/* NOR page program: 0xff padding leaves the flash contents unchanged. */
++static bool sunxi_spif_is_nor_program(const struct spi_mem_op *op)
++{
++	/* SPI NAND reuses these opcodes with a two-byte column address. */
++	if (op->data.dir != SPI_MEM_DATA_OUT || op->addr.nbytes < 3)
++		return false;
++
++	switch (op->cmd.opcode) {
++	case SPINOR_OP_PP:
++	case SPINOR_OP_PP_1_1_4:
++	case SPINOR_OP_PP_1_4_4:
++	case SPINOR_OP_PP_4B:
++	case SPINOR_OP_PP_1_1_4_4B:
++	case SPINOR_OP_PP_1_4_4_4B:
++		return true;
++	default:
++		return false;
++	}
++}
++
++/*
++ * V1 DMA never completes when the length is not a whole number of FIFO words:
++ * the tail stays in the FIFO and the controller is stuck from then on (seen
++ * with 14-byte reads and 10-byte page programs of JFFS2). Pad such transfers
++ * in the bounce buffer: reads drop the extra bytes, NOR programs send 0xff.
++ * Register writes keep their exact length. SPIF_MAX_DATA is a multiple of the
++ * alignment.
++ */
++static size_t sunxi_spif_dma_len(const struct sunxi_spif *spif,
++				 const struct spi_mem_op *op)
++{
++	if (spif->v2 || (op->data.dir != SPI_MEM_DATA_IN &&
++			 !sunxi_spif_is_nor_program(op)))
++		return op->data.nbytes;
++
++	return round_up(op->data.nbytes, SPIF_V1_DMA_LEN_ALIGN);
++}
++
++static bool sunxi_spif_can_dma_direct(const struct sunxi_spif *spif,
++				      const struct spi_mem_op *op)
+ {
+ 	const void *buf;
+ 
+@@ -371,6 +412,13 @@
+ 
+ 	buf = op->data.dir == SPI_MEM_DATA_IN ? op->data.buf.in :
+ 						     op->data.buf.out;
++
++	/* Padded or cache-line sharing reads have to use the bounce buffer. */
++	if (!spif->v2 && op->data.dir == SPI_MEM_DATA_IN)
++		return IS_ALIGNED((unsigned long)buf | op->data.nbytes,
++				  dma_get_cache_alignment());
++	if (sunxi_spif_dma_len(spif, op) != op->data.nbytes)
++		return false;
+ 
+ 	return IS_ALIGNED((unsigned long)buf, sizeof(u32));
+ }
+@@ -431,10 +479,7 @@
+ 	command = FIELD_PREP(SPIF_TCS_DATA_WIDTH,
+ 			     sunxi_spif_width(op->data.buswidth));
+ 	desc->command |= command;
+-	/* Keep short v1 RX in the known-working eight-byte DMA path. */
+-	data_len = !spif->v2 && op->data.dir == SPI_MEM_DATA_IN ?
+-		max_t(size_t, op->data.nbytes, SPIF_V1_MIN_DMA_RX) :
+-		op->data.nbytes;
++	data_len = sunxi_spif_dma_len(spif, op);
+ 	desc->data_len |= spif->v2 ?
+ 		FIELD_PREP(SPIF_DESC_DATA_LEN_V2, data_len) :
+ 		FIELD_PREP(SPIF_DESC_DATA_LEN_V1, data_len);
+@@ -518,7 +563,7 @@
+ 		val &= ~SPIF_GC_DTR_EN;
+ 	writel(val, spif->base + SPIF_GC_REG);
+ 	if (op->data.nbytes) {
+-		if (sunxi_spif_can_dma_direct(op)) {
++		if (sunxi_spif_can_dma_direct(spif, op)) {
+ 			ret = spi_controller_dma_map_mem_op_data(ctlr, op, &sgt);
+ 			if (!ret) {
+ 				data_dma = sg_dma_address(sgt.sgl);
+@@ -534,9 +579,13 @@
+ 		}
+ 		if (!direct_dma) {
+ 			data_dma = spif->buffer_dma;
+-			if (op->data.dir == SPI_MEM_DATA_OUT)
++			if (op->data.dir == SPI_MEM_DATA_OUT) {
+ 				memcpy(spif->buffer, op->data.buf.out,
+ 				       op->data.nbytes);
++				memset(spif->buffer + op->data.nbytes, 0xff,
++				       sunxi_spif_dma_len(spif, op) -
++				       op->data.nbytes);
++			}
+ 		}
+ 	}
+ 	sunxi_spif_build_desc(spif, op, data_dma);

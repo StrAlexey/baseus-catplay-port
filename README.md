@@ -5,6 +5,8 @@ the main screen and the instrument cluster on a PSA head unit (Peugeot 508 / NAC
 by replacing the dongle's stock closed firmware with the open-source
 [CatPlay](https://github.com/catplay-labs/catplay) stack.
 
+There is also a port for the SmartBox HW301. It has its own files and build, see [hw301](hw301/).
+
 ## Why
 
 Many cheap wireless CarPlay adapters drive only one display. The stock firmware of this

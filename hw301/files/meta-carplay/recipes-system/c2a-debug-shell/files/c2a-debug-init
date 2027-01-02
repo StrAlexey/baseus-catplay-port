@@ -1,0 +1,45 @@
+#!/bin/sh
+# CatPlay debug WRAPPER init. Runs the real carlinkit_otalib (so USB, radio,
+# LED and the whole bring-up happen exactly as in production) but first forks a
+# background logger that waits for carlinkit to mount /persist (JFFS2 on NOR),
+# then dumps the kernel log + hardware state into files there. carlinkit also
+# writes its own progress via dmesg!(), so /persist/dbg-dmesg.txt ends up with
+# both kernel events (mmc/sdio/ws2812b/rtl) and carlinkit's boot log. Read it
+# back by dumping the persist mtd over FEL and extracting the JFFS2 offline.
+
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+
+(
+	# wait for carlinkit to mount /persist
+	n=0
+	while ! grep -q ' /persist ' /proc/mounts 2>/dev/null; do
+		n=$((n+1)); [ $n -gt 40 ] && break; sleep 1
+	done
+
+	snap() {
+		echo "=DBGDIAG= $(date 2>/dev/null)"
+		uname -a
+		echo "[mounts]"; grep -E 'persist|mtd|ubi' /proc/mounts 2>/dev/null
+		echo "[sdio] (RTL8733BS = 0xb733)"; ls /sys/bus/sdio/devices/ 2>&1
+		for d in /sys/bus/sdio/devices/*/device; do [ -e "$d" ] && echo "  $d=$(cat "$d" 2>/dev/null)"; done
+		echo "[mmc_host]"; ls /sys/class/mmc_host/ 2>&1
+		echo "[leds]"; ls /sys/class/leds/ 2>&1
+		for l in /sys/class/leds/*; do [ -e "$l/brightness" ] && echo "  $l bri=$(cat "$l/brightness" 2>/dev/null) max=$(cat "$l/max_brightness" 2>/dev/null)"; done
+		echo "[spi]"; ls /sys/bus/spi/devices/ 2>&1
+		echo "[net]"; ls /sys/class/net/ 2>&1
+		echo "[rfkill]"; ls /sys/class/rfkill/ 2>&1
+		echo "[hci]"; ls /sys/class/bluetooth/ 2>&1
+	}
+
+	# capture repeatedly: radio/LED/carlinkit activity appears over the first
+	# ~90 s, so refresh the snapshot and full dmesg several times.
+	i=0
+	while [ $i -lt 10 ]; do
+		{ snap; echo "=DBGDMESG="; dmesg 2>/dev/null; echo "=DBGEND="; } > /persist/dbg-dmesg.txt 2>/dev/null
+		sync 2>/dev/null
+		i=$((i+1)); sleep 10
+	done
+) &
+
+exec /usr/bin/carlinkit_otalib

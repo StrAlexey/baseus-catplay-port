@@ -1,0 +1,248 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * CatPlay device tree for the Baseus wireless CarPlay dongle.
+ *
+ * SoC     : Allwinner V851s3 (sun8i-v853), FEL soc id 0x1886
+ * Radio   : Realtek RTL8733BS (SDIO Wi-Fi 4 + UART Bluetooth combo)
+ * Flash   : Winbond W25Q128 SPI NOR, 16 MiB, on the SPIF controller
+ *
+ * Derived from v851s3-aic8800d80.dts (same SoC / reference board), with the
+ * AIC8800 combo radio replaced by the RTL8733BS and the boot flash changed
+ * from SPI-NAND to SPI-NOR.
+ *
+ * Pinout confirmed from the stock NOR dump (stock-board.dts, board
+ * v851s-lybox_rtl8): Wi-Fi SDIO PE0-PE5 on mmc1 (sdc1 @04021000), radio power
+ * rail PE6 (bt_wifi_pwr), Wi-Fi chip_en PE8 (wlan chip_en), Bluetooth on UART2
+ * (PE10-PE13), BT reset PD20 (bt_rst_n). Still verify from the live kernel log
+ * after the first flash. See the handover note.
+ */
+/dts-v1/;
+#include "sun8i-v853.dtsi"
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/leds/common.h>
+
+/ {
+	model = "CatPlay V851S3 RTL8733BS (Baseus)";
+	compatible = "catplay,v851s3-rtl8733bs", "allwinner,v851s", "allwinner,sun8i-v853";
+	/delete-node/ thermal-zones;
+
+	boot-params {
+		compatible = "catplay,boot-params";
+		mmc-async-probe = "sunxi-mmc";
+		main-udc = "musb-hdrc.2.auto";
+		main-role-switch = "4100000.usb";
+		mfi-bus = <3>;
+		mfi-addr = <0x10>;
+		boot-delay = <4>; /* seconds, added to the persist startup delay */
+	};
+
+	reg_vcc_3v3: vcc-3v3 {
+		compatible = "regulator-fixed";
+		regulator-name = "vcc-3v3";
+		regulator-min-microvolt = <3300000>;
+		regulator-max-microvolt = <3300000>;
+	};
+
+	/* Radio power rail: PE6 (bt_wifi_pwr_gpio in the stock DTB). Powers the
+	 * whole RTL8733BS combo (Wi-Fi + BT). */
+	reg_vcc_wifi: regulator-vcc-wifi {
+		compatible = "regulator-fixed";
+		regulator-name = "vcc_wifi";
+		regulator-min-microvolt = <3300000>;
+		regulator-max-microvolt = <3300000>;
+		gpio = <&pio 4 6 GPIO_ACTIVE_HIGH>; /* PE6: bt_wifi_pwr */
+		enable-active-high;
+	};
+
+	/* Chip enables released after power-on: PE8 = Wi-Fi chip_en (wlan chip_en
+	 * in the stock DTB), PD20 = BT reset (bt_rst_n). Both active-low. */
+	wifi_pwrseq: wifi-pwrseq {
+		compatible = "mmc-pwrseq-simple";
+		reset-gpios = <&pio 4 8 GPIO_ACTIVE_LOW>,  /* PE8: wlan chip_en */
+			      <&pio 3 20 GPIO_ACTIVE_LOW>; /* PD20: bt_rst_n */
+		post-power-on-delay-ms = <100>;
+		power-off-delay-us = <5000000>;
+	};
+
+	aliases {
+		spi0 = &spif;
+		serial0 = &uart0;
+		i2c3 = &i2c3;
+	};
+
+	chosen {
+		bootargs = C2A_BOOTARGS;
+	};
+
+	memory@40000000 {
+		device_type = "memory";
+		reg = <0x40000000 0x04000000>;	/* 64 MiB (Baseus V851s3, proven by SPL auto_scan) */
+	};
+};
+
+&mbus {
+	status = "disabled";
+};
+
+&ve {
+	status = "okay";
+};
+
+&wdt {
+	status = "okay";
+};
+
+&usb_otg {
+	dr_mode = "peripheral";
+	usb-role-switch;
+	status = "okay";
+};
+
+&usbphy {
+	status = "okay";
+};
+
+&dcxo {
+	clock-frequency = <24000000>;
+};
+
+&pio {
+	vcc-pc-supply = <&reg_vcc_3v3>;
+
+	/* Four-wire UART2 on PE10-PE13 (Bluetooth HCI). */
+	uart2_pe10_pins: uart2-pe10-pins {
+		pins = "PE10", "PE11", "PE12", "PE13";
+		function = "uart2";
+		allwinner,pinmux = <6>;
+		bias-pull-up;
+	};
+
+	/* WS2812B RGB status LED data line: SPI3 MOSI on PH12. Only MOSI is
+	 * routed (WS2812B is single-wire), so PH11/PH13/PH14 stay free -- PH13/
+	 * PH14 are the MFi I2C3 above. Mux 6 = spi3, as in the stock DTB. */
+	spi3_mosi_ph12_pin: spi3-mosi-ph12-pin {
+		pins = "PH12";
+		function = "spi3";
+		allwinner,pinmux = <6>;
+	};
+};
+
+/* MFi coprocessor I2C: PH13 SCL / PH14 SDA on hardware TWI3 mux 5. */
+&i2c3_ph13_pins {
+	bias-pull-up;
+};
+
+&i2c3 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&i2c3_ph13_pins>;
+	clock-frequency = <100000>;
+	status = "okay";
+};
+
+&uart2 {
+	status = "okay";
+	pinctrl-names = "default";
+	pinctrl-0 = <&uart2_pe10_pins>;
+	uart-has-rtscts;
+
+	bluetooth {
+		/* CatPlay's rtl8733bs-bt binding takes only the compatible, as in the
+		 * v821b-rtl8733bs reference; BT shares the radio power rail (PE6) and
+		 * its reset (PD20) is released by wifi_pwrseq above. */
+		compatible = "realtek,rtl8733bs-bt";
+	};
+};
+
+/* NAND SPI controller left disabled: this board boots from NOR on SPIF. */
+&spi0 {
+	compatible = "allwinner,sun8i-v851-spi", "allwinner,sun50i-r329-spi";
+	allwinner,sample-mode = <1>;
+	allwinner,sample-delay = <18>;
+	pinctrl-0 = <&spi0_pins>;
+	pinctrl-names = "default";
+	status = "disabled";
+};
+
+/*
+ * Boot flash: Winbond W25Q128 SPI NOR (16 MiB).
+ * sample-mode 0 / delay 25 carried over from the reference board; retune if
+ * reads are unreliable. Quad I/O (rx/tx bus width 4) is supported by W25Q128.
+ */
+&spif {
+	allwinner,sample-mode = <0>;
+	allwinner,sample-delay = <25>;
+	status = "okay";
+
+	flash@0 {
+		compatible = "jedec,spi-nor";
+		reg = <0>;
+		spi-max-frequency = <80000000>;
+		spi-rx-bus-width = <4>;
+		spi-tx-bus-width = <4>;
+	};
+};
+
+/*
+ * RTL8733BS Wi-Fi on SDIO (MMC1). Standard SDIO binding -- none of the AIC
+ * combo-chip "c2a,*" properties (btmode_pin, uart_baud, uart_flowctrl) apply.
+ */
+&mmc1 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&mmc1_pins>;
+	max-frequency = <50000000>;
+	bus-width = <4>;
+	non-removable;
+	cap-sdio-irq;
+	ignore-pm-notify;
+	keep-power-in-suspend;
+	no-mmc;
+	no-sd;
+	no-sdio-reset;
+	vmmc-supply = <&reg_vcc_wifi>;
+	mmc-pwrseq = <&wifi_pwrseq>;
+	status = "okay";
+};
+
+/*
+ * RGB status LED. The real Baseus LED is NOT the ws2812b-on-SPI used by the
+ * CatPlay reference boards: the stock DTB drives it through the vendor
+ * "ly,dev" node as a 3-channel RGB on PA6/PA7/PA8. Verified live on this unit
+ * over /dev/mem - the channels are ACTIVE-LOW (PA7/PA8 = green+blue light
+ * cyan; the red pin PA6 drives no visible element on this board). Expose it to
+ * carlinkit as a multicolor "rgb:status" built from three GPIO LEDs so the app
+ * can blink/solid it like the stock firmware. SPI3 (wrong pins) is disabled.
+ */
+&spi3 {
+	status = "disabled";
+};
+
+/ {
+rgb_leds: rgb-leds {
+	compatible = "gpio-leds";
+
+	led_r: led-red {
+		gpios = <&pio 0 6 GPIO_ACTIVE_LOW>;   /* PA6 */
+		color = <LED_COLOR_ID_RED>;
+		default-state = "off";
+	};
+
+	led_g: led-green {
+		gpios = <&pio 0 7 GPIO_ACTIVE_LOW>;   /* PA7 */
+		color = <LED_COLOR_ID_GREEN>;
+		default-state = "off";
+	};
+
+	led_b: led-blue {
+		gpios = <&pio 0 8 GPIO_ACTIVE_LOW>;   /* PA8 */
+		color = <LED_COLOR_ID_BLUE>;
+		default-state = "off";
+	};
+};
+
+rgb_status: rgb-status {
+	compatible = "leds-group-multicolor";
+	color = <LED_COLOR_ID_RGB>;
+	function = LED_FUNCTION_STATUS;
+	leds = <&led_r>, <&led_g>, <&led_b>;
+};
+};
