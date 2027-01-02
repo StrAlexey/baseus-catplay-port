@@ -36,6 +36,7 @@ This branch adds a second board, the SmartBox HW301 (board RSY03 V1.0). It runs 
 real HW301: [semitop7](https://github.com/StrAlexey/baseus-catplay-port/issues/1) built it,
 flashed it and tried it in the car. I don't have this dongle, so my own images are only checked
 on the PC.
+Hardware PWM dimming has been verified on the HW301.
 
 The board is close to the Baseus: same SoC family, same RAM settings, same radio, 16 MiB of
 flash. The wiring is different, and comes from the device tree and logs of its stock firmware:
@@ -52,9 +53,31 @@ flash. The wiring is different, and comes from the device tree and logs of its s
 
 PE10 and PE11 are held low, as the stock kernel does. The flash is read over two lines instead
 of four, because the kernel cannot switch this chip to four. Bluetooth runs without flow
-control, so its config file differs in one bit. The LED is green: all three colours at once,
-like on the Baseus, give a bright white here. To pick another colour, change `0 1 0`
-(red, green, blue) in `boot_ultra.rs`.
+control, so its config file differs in one bit.
+
+Only the HW301 build applies the V851S driver patch. Its Kconfig enables PWM and PWM-driven LEDs.
+All boards use a red background in debug builds and a black background in release builds.
+The Baseus keeps its steady cyan GPIO indicator.
+
+The status LEDs use active-low PWM on PH11 (channel 4), PE7 (7) and PH0 (0).
+The V851S driver uses the 24 MHz oscillator and 24,000 ticks per period (1 kHz).
+The brightness range remains 0–255. To check a running build over SSH, run
+`cat /sys/kernel/debug/pwm`. Expect one controller at `2000c00.pwm` with
+channels 0, 4 and 7 enabled and a period of 1,000,000 ns.
+
+| HW301 LED | Connection state |
+|---|---|
+| White | Booting |
+| Blue | Searching for a saved iPhone or pairing over Bluetooth |
+| Pulsing blue | Waiting for an iPhone without actively searching |
+| Purple | Bluetooth connected, establishing the initial wireless CarPlay session |
+| Green | Active session with both the car and iPhone |
+| Pulsing green | Reconnecting after a CarPlay session ended |
+| Red | Connection error or reconnect deadline exceeded |
+
+Both pulses fade out over 1.2 seconds and back in over 1.2 seconds.
+The NAC night setting limits brightness to 64 at night and 255 during the day.
+The HW301's physical channel order for `multi_intensity` is green, red, blue.
 
 Build it like the Baseus, with the other machine name:
 

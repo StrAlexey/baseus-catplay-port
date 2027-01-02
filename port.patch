@@ -32,7 +32,7 @@ index e359f66..d0c4f17 100644
          let hardware = params.hardware()?;
          Ok(match self {
 diff --git a/meta-carplay/recipes-bsp/carlinkit-otalib/src/boot/boot_ultra.rs b/meta-carplay/recipes-bsp/carlinkit-otalib/src/boot/boot_ultra.rs
-index 7e60a06..2697bec 100644
+index 7e60a06..4b68d37 100644
 --- a/meta-carplay/recipes-bsp/carlinkit-otalib/src/boot/boot_ultra.rs
 +++ b/meta-carplay/recipes-bsp/carlinkit-otalib/src/boot/boot_ultra.rs
 @@ -30,6 +30,11 @@ impl BootUltra {
@@ -47,24 +47,21 @@ index 7e60a06..2697bec 100644
          let boot = match platform.params(&params) {
              Ok(boot) => boot,
              Err(err) => {
-@@ -54,6 +59,23 @@ impl BootUltra {
+@@ -54,6 +59,20 @@ impl BootUltra {
              }
          }
  
-+        // CATPLAY: on V851 carlinkit is the only thing that can light the status
-+        // LED. The kernel leds-group-multicolor driver sets rgb:status to 0 at probe
-+        // and nothing else writes it (unlike imx, which calls setup_rgb above).
-+        // rgb:status = gpio-leds PA6/7/8. PA6 is a common/enable (active-low),
-+        // not red: all three must be driven (1 1 1) to get steady cyan (verified live).
-+        if let BootPlatform::V851 = platform {
-+            // The HW301 has a plain RGB LED: 1 1 1 is a bright white there, so green only.
-+            if BootPlatform::is_hw301() {
-+                dmesg!("[boot] Setting status LED (green)");
-+                let _ = SystemUtil::run_shell("echo 0 1 0 > /sys/class/leds/rgb:status/multi_intensity");
-+            } else {
-+                dmesg!("[boot] Setting status LED (cyan)");
-+                let _ = SystemUtil::run_shell("echo 1 1 1 > /sys/class/leds/rgb:status/multi_intensity");
-+            }
++        if BootPlatform::is_hw301() {
++            let _ = SystemUtil::run_shell(
++                "cd /sys/class/leds/rgb:status && \
++                 max=$(cat max_brightness) && \
++                 echo $max $max $max > multi_intensity && \
++                 echo $max > brightness",
++            );
++        } else if let BootPlatform::V851 = platform {
++            // Baseus PA6 is the common enable. Drive all three GPIOs for cyan.
++            dmesg!("[boot] Setting status LED (cyan)");
++            let _ = SystemUtil::run_shell("echo 1 1 1 > /sys/class/leds/rgb:status/multi_intensity");
 +            let _ = SystemUtil::run_shell("echo 1 > /sys/class/leds/rgb:status/brightness");
 +        }
 +
@@ -409,14 +406,15 @@ index 350cb89..8f7b4fd 100644
 +CONFIG_LEDS_GPIO=y
 +CONFIG_LEDS_GROUP_MULTICOLOR=y
 diff --git a/meta-sunxi/recipes-kernel/linux-sunxi/linux-sunxi_git.bb b/meta-sunxi/recipes-kernel/linux-sunxi/linux-sunxi_git.bb
-index bba3427..e25ef9e 100644
+index bba3427..26f509c 100644
 --- a/meta-sunxi/recipes-kernel/linux-sunxi/linux-sunxi_git.bb
 +++ b/meta-sunxi/recipes-kernel/linux-sunxi/linux-sunxi_git.bb
-@@ -66,6 +66,7 @@ SRC_URI:append = " file://drivers/mtd/spi-nand/0003-mtd-spinand-add-Foresee-FS35
+@@ -66,6 +66,8 @@ SRC_URI:append = " file://drivers/mtd/spi-nand/0003-mtd-spinand-add-Foresee-FS35
  SRC_URI:append = " file://drivers/mtd/0002-mtd-log-SPI-NOR-and-SPI-NAND-chip-IDs.patch"
  SRC_URI:append = " file://drivers/spi/0002-spi-sun6i-add-V851-half-cycle-sample-mode.patch"
  SRC_URI:append = " file://drivers/spi/0003-spi-sun6i-add-V851-sample-delay.patch"
 +SRC_URI:append = " file://drivers/spi/0004-spi-sunxi-spif-pad-unaligned-v1-DMA-lengths.patch"
++SRC_URI:append:v851se-rtl8733bs-hw301 = " file://drivers/pwm/001-pwm-add-v851se-rtl8733bs-hw301.patch"
  SRC_URI:append = " file://drivers/crypto/allwinner/sun8i-ce/0001-crypto-sun8i-ce-add-native-AES-CTR.patch"
  SRC_URI:append = " file://drivers/crypto/allwinner/sun8i-ce/0002-crypto-sun8i-ce-add-CE23-descriptor-support.patch"
  SRC_URI:append = " file://drivers/crypto/allwinner/sun8i-ce/0003-crypto-sun8i-ce-use-CE23-cipher-descriptors.patch"

@@ -128,10 +128,10 @@ index 735775e..9adf0f6 100644
                  // Mark transfer as failed
                  match self.files.remove(&id).is_some() {
 diff --git a/bluetooth/catplay_bt/src/bluez_manager.rs b/bluetooth/catplay_bt/src/bluez_manager.rs
-index 6745d02..5e54ad7 100644
+index 6745d02..ee22f00 100644
 --- a/bluetooth/catplay_bt/src/bluez_manager.rs
 +++ b/bluetooth/catplay_bt/src/bluez_manager.rs
-@@ -4,7 +4,7 @@ use dbus::channel::MatchingReceiver;
+@@ -4,13 +4,13 @@ use dbus::channel::MatchingReceiver;
  use dbus::message::MatchRule;
  use dbus::nonblock::{Proxy, SyncConnection};
  use dbus_crossroads::Crossroads;
@@ -139,17 +139,26 @@ index 6745d02..5e54ad7 100644
 +use log::{debug, info, warn};
  use macaddr::MacAddr6;
  use std::{
-     collections::HashMap,
-@@ -56,6 +56,8 @@ pub struct BluezManager {
+-    collections::HashMap,
++    collections::{HashMap, HashSet},
+     sync::{
+         Arc,
+-        atomic::{AtomicU32, Ordering},
++        atomic::{AtomicBool, AtomicU32, Ordering},
+     },
+     time::Duration,
+ };
+@@ -56,6 +56,9 @@ pub struct BluezManager {
  
      iap2_conn: Option<DbusConnection>,
      iap2_registered: Arc<AtomicU32>,
 +
 +    events_conn: Option<DbusConnection>,
++    pairing: Arc<AtomicBool>,
  }
  
  #[derive(thiserror::Error, Debug)]
-@@ -71,6 +73,20 @@ pub enum BluezError {
+@@ -71,6 +74,20 @@ pub enum BluezError {
  }
  pub type BluezResult<T> = Result<T, BluezError>;
  
@@ -170,16 +179,17 @@ index 6745d02..5e54ad7 100644
  pub(crate) fn bluez_parse_path(path: &str) -> Option<(String, String)> {
      // "/org/bluez/hci0/dev_AA:BB:CC:DD:EE:FF"
      let parts: Vec<&str> = path.trim_matches('/').split('/').collect();
-@@ -107,6 +123,8 @@ impl BluezManager {
+@@ -107,6 +124,9 @@ impl BluezManager {
  
              iap2_conn: None,
              iap2_registered: Arc::new(AtomicU32::new(0)),
 +
 +            events_conn: None,
++            pairing: Default::default(),
          }
      }
  
-@@ -314,7 +332,7 @@ impl BluezManager {
+@@ -314,7 +334,7 @@ impl BluezManager {
          )));
          register_pin_agent_interface(&mut cr, agent_path, agent);
  
@@ -188,7 +198,7 @@ index 6745d02..5e54ad7 100644
              MatchRule::new_method_call(),
              Box::new(move |msg, c| {
                  if let Err(err) = cr.handle_message(msg, c) {
-@@ -335,15 +353,24 @@ impl BluezManager {
+@@ -335,15 +355,24 @@ impl BluezManager {
              .method_call(
                  "org.bluez.AgentManager1",
                  "RegisterAgent",
@@ -216,7 +226,7 @@ index 6745d02..5e54ad7 100644
  
          self.agent_store = Some(agent_store);
          self.agent_conn = Some(conn);
-@@ -448,4 +475,118 @@ impl BluezManager {
+@@ -448,4 +477,149 @@ impl BluezManager {
  
          Ok(())
      }
@@ -252,11 +262,22 @@ index 6745d02..5e54ad7 100644
 +        Ok(())
 +    }
 +
++    pub fn is_pairing(&self) -> bool {
++        self.pairing.load(Ordering::Relaxed) || self.get_pairing_request().is_some()
++    }
++
 +    /// Logs every connection/pairing change of a peer and marks freshly paired phones as trusted: code-free
 +    /// pairing completes in the kernel without asking the agent.
 +    pub async fn watch_devices(&mut self) -> BluezResult<()> {
 +        const KEYS: [&str; 5] = ["Connected", "Paired", "Bonded", "Trusted", "ServicesResolved"];
 +
++        let track_pairing = catplay_util::is_hw301();
++        let mut known = HashSet::new();
++        if track_pairing {
++            known.extend(Self::bonded_devices().await.unwrap_or_default());
++        }
++        let mut pairing = HashSet::new();
++        let active = self.pairing.clone();
 +        let conn = Self::open_client_connection().await?;
 +        let mut rule = MatchRule::new_signal("org.freedesktop.DBus.Properties", "PropertiesChanged");
 +        rule.path = Some("/org/bluez".into());
@@ -264,7 +285,7 @@ index 6745d02..5e54ad7 100644
 +        conn.conn.add_match_no_cb(&rule.match_str()).await?;
 +        conn.conn.start_receive(
 +            rule,
-+            Box::new(|msg, _| {
++            Box::new(move |msg, _| {
 +                if let Ok((iface, changed)) = msg.read2::<String, dbus::arg::PropMap>()
 +                    && iface == "org.bluez.Device1"
 +                {
@@ -273,8 +294,28 @@ index 6745d02..5e54ad7 100644
 +                            let path = msg.path().map(|path| path.to_string()).unwrap_or_default();
 +                            info!("Bluetooth {}: {key}={}", path.rsplit('/').next().unwrap_or_default(), value != 0);
 +                            if key == "Bonded" && value != 0 {
-+                                BluezPinAgent::spawn_trust_after_pairing(path);
++                                BluezPinAgent::spawn_trust_after_pairing(path.clone());
 +                            }
++                            if !track_pairing {
++                                continue;
++                            }
++                            match (key, value != 0) {
++                                ("Connected", true) if !known.contains(&path) => {
++                                    pairing.insert(path);
++                                }
++                                ("Connected", false) | ("Paired", true) => {
++                                    pairing.remove(&path);
++                                }
++                                ("Bonded", true) => {
++                                    pairing.remove(&path);
++                                    known.insert(path);
++                                }
++                                ("Bonded", false) => {
++                                    known.remove(&path);
++                                }
++                                _ => {}
++                            }
++                            active.store(!pairing.is_empty(), Ordering::Relaxed);
 +                        }
 +                    }
 +                }
@@ -390,7 +431,7 @@ index 59c9c28..94fe604 100644
              return;
          };
 diff --git a/bluetooth/catplay_iap2_bt/src/lib.rs b/bluetooth/catplay_iap2_bt/src/lib.rs
-index 92ce70f..f3f41f1 100644
+index 92ce70f..c892213 100644
 --- a/bluetooth/catplay_iap2_bt/src/lib.rs
 +++ b/bluetooth/catplay_iap2_bt/src/lib.rs
 @@ -7,7 +7,7 @@ use catplay_iap2_client::{
@@ -513,6 +554,17 @@ index 92ce70f..f3f41f1 100644
      /// Query local MAC address of Bluetooth device.
      ///
      /// Early in the boot process this function may fail, and can be externally retried again in intervals.
+@@ -167,6 +240,10 @@ impl BluetoothManager {
+         Ok(())
+     }
+ 
++    pub fn is_pairing(&self) -> bool {
++        self.bluez.as_ref().is_some_and(BluezManager::is_pairing)
++    }
++
+     pub fn get_last_connected(&mut self) -> Option<MacAddr6> {
+         *self.last_connect.lock().unwrap()
+     }
 diff --git a/c2a/catplay_c2a/Cargo.toml b/c2a/catplay_c2a/Cargo.toml
 index 5270b92..0dedb60 100644
 --- a/c2a/catplay_c2a/Cargo.toml
@@ -595,7 +647,7 @@ index 83e9fea..6cefeee 100644
          warn!("Tracing is enabled (overhead)");
          SessionTracer::enable_globally();
 diff --git a/c2a/catplay_c2a/src/prod_gadget.rs b/c2a/catplay_c2a/src/prod_gadget.rs
-index bdd3853..839ccb0 100644
+index bdd3853..ff23cb3 100644
 --- a/c2a/catplay_c2a/src/prod_gadget.rs
 +++ b/c2a/catplay_c2a/src/prod_gadget.rs
 @@ -9,6 +9,7 @@ use catplay_carplay::{
@@ -606,16 +658,27 @@ index bdd3853..839ccb0 100644
  use catplay_carplay_tx_gadget::client::{CarPlayUsbClientGadget, CarPlayUsbClientGadgetError, CarPlayUsbClientGadgetStatus};
  use catplay_hap::HomekitStorageRef;
  use catplay_iap2_usb::GadgetError;
-@@ -17,7 +18,7 @@ use catplay_util::{
+@@ -17,7 +18,10 @@ use catplay_util::{
      AsyncShutdown, EventReconciler, EventSleeper, EventToken, Reconcilable, Reconciler, deadline_after, event_select, mpsc,
  };
  use log::{debug, error, info};
 -use tokio::sync::Mutex as TokioMutex;
 +use tokio::sync::{Mutex as TokioMutex, watch};
++
++mod status_led;
++use status_led::StatusLed;
  
  use crate::proxy_rpc::{CarManager, CarPlayRxSession, TxAdapter, TxAdapterOp};
  
-@@ -53,6 +54,12 @@ pub struct ProdGadget {
+@@ -45,6 +49,7 @@ pub struct ProdGadgetConfig {
+ 
+ pub struct ProdGadget {
+     cfg: ProdGadgetConfig,
++    led: Option<StatusLed>,
+ 
+     rx: Option<Reconciler<CarPlayWirelessGadget<CarPlayRxSession>>>,
+     // rx_usb: Option<Reconciler<CarPlayUsbGadget<CarPlayRxSession>>>,
+@@ -53,6 +58,12 @@ pub struct ProdGadget {
  
      last_tx: Arc<Mutex<Option<ProdGadgetSession>>>,
      burst_wakeups: bool,
@@ -628,7 +691,24 @@ index bdd3853..839ccb0 100644
  }
  
  #[derive(Clone, PartialEq, Debug, thiserror::Error)]
-@@ -112,6 +119,8 @@ impl ProdGadget {
+@@ -62,6 +73,9 @@ pub enum ProdGadgetError {
+     #[error("Tx error: {0}")]
+     Tx(#[from] CarPlayUsbClientGadgetError),
+ 
++    #[error("Failed to initialize the car session")]
++    CarSetup,
++
+     #[error("Failed to setup usb client, missing udc? {0}")]
+     FailedToSetupUsbClient(GadgetError),
+ 
+@@ -106,12 +120,15 @@ impl ProdGadget {
+         Reconciler::new(
+             Self {
+                 cfg,
++                led: StatusLed::new(),
+                 // rx_usb: None,
+                 rx: None,
+                 tx: None,
                  pending_transmitter: Default::default(),
                  last_tx: Default::default(),
                  burst_wakeups: false,
@@ -637,7 +717,17 @@ index bdd3853..839ccb0 100644
              },
              Ok(ProdGadgetState::Initial),
          )
-@@ -219,6 +228,10 @@ impl Reconcilable for ProdGadget {
+@@ -168,6 +185,9 @@ impl Reconcilable for ProdGadget {
+         };
+ 
+         if new.is_err() {
++            if let Some(led) = &mut self.led {
++                led.error();
++            }
+             debug!("Cleaning up due to error state");
+             self.pending_transmitter.lock().await.take();
+             if let Some(rx) = self.rx.as_mut() {
+@@ -219,6 +239,10 @@ impl Reconcilable for ProdGadget {
                  Some(&self.cfg.bt_cache_file),
                  {
                      let car = self.last_tx.clone();
@@ -648,7 +738,7 @@ index bdd3853..839ccb0 100644
  
                      move || {
                          let Some(car) = car.lock().unwrap().clone() else {
-@@ -226,7 +239,7 @@ impl Reconcilable for ProdGadget {
+@@ -226,7 +250,7 @@ impl Reconcilable for ProdGadget {
                          };
  
                          let sess = TxAdapter::new(car.proxy_tx.clone());
@@ -657,7 +747,7 @@ index bdd3853..839ccb0 100644
                      }
                  },
              ));
-@@ -239,6 +252,8 @@ impl Reconcilable for ProdGadget {
+@@ -239,6 +263,8 @@ impl Reconcilable for ProdGadget {
                  self.cfg.udc_tx.as_deref(),
                  self.cfg.homekit_tx.clone(),
                  false,
@@ -666,11 +756,279 @@ index bdd3853..839ccb0 100644
              )
              .map_err(|err| LocalError::FailedToSetupUsbClient(err))?;
              self.tx.replace(gadget);
+@@ -261,8 +287,17 @@ impl Reconcilable for ProdGadget {
+             let proxy_chan = mpsc::unbounded();
+             let car_state = ProdGadgetSession { proxy_tx: proxy_chan.0 };
+ 
+-            let transmitter2 = CarManager::new(transmitter, proxy_chan.1, self.cfg.persist_dir.clone());
+-            transmitter2.await.expect("TODO").background();
++            let car = CarManager::new(transmitter, proxy_chan.1, self.cfg.persist_dir.clone()).await;
++            if let Some(led) = &mut self.led {
++                let car = car.map_err(|err| {
++                    error!("Car session setup failed: {err:?}");
++                    LocalError::CarSetup
++                })?;
++                led.car = Some(car.subscribe_status());
++                car.background();
++            } else {
++                car.expect("Car session setup failed").background();
++            }
+             self.last_tx.lock().unwrap().replace(car_state);
+         }
+ 
+@@ -270,6 +305,10 @@ impl Reconcilable for ProdGadget {
+         rx.child_mut()
+             .set_invites_blocked(self.last_tx.lock().unwrap().is_none());
+ 
++        if let Some(led) = &mut self.led {
++            led.update(rx.state().as_ref().ok(), rx.child().progress(), tx.state().is_err());
++        }
++
+         match _status {
+             ProdGadgetState::Initial => ProdGadgetState::WaitingForUdc.into(),
+             ProdGadgetState::WaitingForUdc => ProdGadgetState::WaitingForUsbTransmitterGadget.into(),
+diff --git a/c2a/catplay_c2a/src/prod_gadget/status_led.rs b/c2a/catplay_c2a/src/prod_gadget/status_led.rs
+new file mode 100644
+index 0000000..41df12f
+--- /dev/null
++++ b/c2a/catplay_c2a/src/prod_gadget/status_led.rs
+@@ -0,0 +1,221 @@
++use std::{
++    fs,
++    time::{Duration, Instant},
++};
++
++use catplay_carplay_rx_gadget::{CarPlayWirelessGadgetState as Rx, WirelessProgress};
++use catplay_util::{AbortOnDropHandle, sleep, spawn};
++use tokio::sync::watch;
++
++use crate::proxy_rpc::OverlayPeerState as Peer;
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum Mode {
++    Boot,
++    Waiting,
++    Searching,
++    Connecting,
++    Active,
++    Reconnecting,
++    Error,
++}
++
++impl Mode {
++    fn select(rx: Option<&Rx>, progress: WirelessProgress, peer: Peer, failed: bool) -> Self {
++        if failed || rx.is_none() {
++            return Self::Error;
++        }
++        match peer {
++            Peer::Connected | Peer::ConnectedWithoutScreen => return Self::Active,
++            Peer::Unconnected => {}
++        }
++        match progress {
++            WirelessProgress::Searching | WirelessProgress::Pairing => Self::Searching,
++            WirelessProgress::Connecting => Self::Connecting,
++            WirelessProgress::Failed => Self::Error,
++            WirelessProgress::Reconnecting => Self::Reconnecting,
++            WirelessProgress::Waiting => match rx {
++                Some(Rx::Receiving) => Self::Connecting,
++                Some(Rx::StartingLastConnect { .. }) => Self::Searching,
++                Some(Rx::Inviting | Rx::Passive) => Self::Waiting,
++                _ => Self::Boot,
++            },
++        }
++    }
++
++    fn pulses(self) -> bool {
++        matches!(self, Self::Waiting | Self::Reconnecting)
++    }
++
++    fn intensity(self, elapsed: Duration) -> [u8; 3] {
++        let level = if self.pulses() {
++            let phase = (elapsed.as_millis() % 2400) as f32 / 2400.0;
++            (127.5 * (1.0 + (phase * std::f32::consts::TAU).cos())).round() as u8
++        } else {
++            255
++        };
++        // HW301 multi_intensity order is green, red, blue.
++        match self {
++            Self::Boot => [255, 255, 255],
++            Self::Waiting | Self::Searching => [0, 0, level],
++            Self::Connecting => [0, 255, 255],
++            Self::Active | Self::Reconnecting => [level, 0, 0],
++            Self::Error => [0, 255, 0],
++        }
++    }
++
++    fn write(self, elapsed: Duration) -> std::io::Result<()> {
++        let [g, r, b] = self.intensity(elapsed);
++        fs::write("/sys/class/leds/rgb:status/multi_intensity", format!("{g} {r} {b}\n"))
++    }
++}
++
++pub(super) struct StatusLed {
++    pub(super) car: Option<watch::Receiver<(Peer, bool)>>,
++    mode: Option<Mode>,
++    pulse: Option<AbortOnDropHandle<()>>,
++    night: Option<bool>,
++}
++
++impl StatusLed {
++    pub(super) fn new() -> Option<Self> {
++        catplay_util::is_hw301().then(|| Self {
++            car: None,
++            mode: None,
++            pulse: None,
++            night: None,
++        })
++    }
++
++    pub(super) fn update(&mut self, rx: Option<&Rx>, progress: WirelessProgress, mut failed: bool) {
++        let mut peer = Peer::Unconnected;
++        if let Some(car) = &self.car {
++            failed |= car.has_changed().is_err();
++            let (state, night) = *car.borrow();
++            peer = state;
++            if self.night != Some(night) {
++                match fs::write("/sys/class/leds/rgb:status/brightness", if night { "64" } else { "255" }) {
++                    Ok(()) => self.night = Some(night),
++                    Err(err) => log::warn!("HW301 LED brightness: {err}"),
++                }
++            }
++        }
++        let mode = Mode::select(rx, progress, peer, failed);
++        // Keep the green pulse while a reconnect completes its CarPlay handshake.
++        if self.mode == Some(Mode::Reconnecting) && mode == Mode::Connecting {
++            return;
++        }
++        self.show(mode);
++    }
++
++    pub(super) fn error(&mut self) {
++        self.show(Mode::Error);
++    }
++
++    fn show(&mut self, mode: Mode) {
++        if self.mode == Some(mode) {
++            return;
++        }
++        self.pulse.take();
++        self.mode = Some(mode);
++        if let Err(err) = mode.write(Duration::ZERO) {
++            log::warn!("HW301 LED color: {err}");
++            return;
++        }
++        if mode.pulses() {
++            self.pulse = Some(spawn(async move {
++                let start = Instant::now();
++                loop {
++                    sleep(Duration::from_millis(40)).await;
++                    if let Err(err) = mode.write(start.elapsed()) {
++                        log::warn!("HW301 LED pulse: {err}");
++                        break;
++                    }
++                }
++            }));
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn cached_phone_search_is_steady_blue() {
++        let rx = Rx::StartingLastConnect {
++            hci: "hci0".into(),
++            mac: macaddr::MacAddr6::new(0, 1, 2, 3, 4, 5),
++            peer_mac: macaddr::MacAddr6::new(6, 7, 8, 9, 10, 11),
++        };
++        let mode = |progress| Mode::select(Some(&rx), progress, Peer::Unconnected, false);
++        let searching = mode(WirelessProgress::Waiting);
++        assert_eq!(searching.intensity(Duration::ZERO), [0, 0, 255]);
++        assert_eq!(searching.intensity(Duration::from_millis(1200)), [0, 0, 255]);
++        for state in [Rx::Inviting, Rx::Passive] {
++            let select = |progress| Mode::select(Some(&state), progress, Peer::Unconnected, false);
++            assert_eq!(select(WirelessProgress::Searching), searching);
++            assert_eq!(select(WirelessProgress::Waiting), Mode::Waiting);
++        }
++        assert_eq!(mode(WirelessProgress::Pairing), Mode::Searching);
++        assert_eq!(mode(WirelessProgress::Reconnecting), Mode::Reconnecting);
++    }
++
++    #[test]
++    fn hw301_colors_and_transitions() {
++        use WirelessProgress as W;
++        let idle = |progress| Mode::select(Some(&Rx::Inviting), progress, Peer::Unconnected, false);
++        assert_eq!(Mode::select(Some(&Rx::Initial), W::Waiting, Peer::Unconnected, false), Mode::Boot);
++        assert_eq!(idle(W::Waiting), Mode::Waiting);
++        assert_eq!(idle(W::Pairing), Mode::Searching);
++        assert_eq!(idle(W::Reconnecting), Mode::Reconnecting);
++        assert_eq!(idle(W::Connecting), Mode::Connecting);
++        assert_eq!(Mode::select(Some(&Rx::Receiving), W::Waiting, Peer::Unconnected, false), Mode::Connecting);
++        assert_eq!(idle(W::Failed), Mode::Error);
++        let session = |peer, failed| Mode::select(Some(&Rx::Receiving), W::Reconnecting, peer, failed);
++        assert_eq!(session(Peer::ConnectedWithoutScreen, false), Mode::Active);
++        assert_eq!(session(Peer::Connected, false), Mode::Active);
++        assert_eq!(session(Peer::Connected, true), Mode::Error);
++
++        for (mode, color) in [
++            (Mode::Boot, [255, 255, 255]),
++            (Mode::Searching, [0, 0, 255]),
++            (Mode::Connecting, [0, 255, 255]),
++            (Mode::Active, [255, 0, 0]),
++            (Mode::Error, [0, 255, 0]),
++        ] {
++            assert_eq!(mode.intensity(Duration::from_millis(1200)), color);
++        }
++    }
++
++    #[test]
++    fn reconnect_stays_green_during_handshake() {
++        let mut led = StatusLed { car: None, mode: Some(Mode::Reconnecting), pulse: None, night: None };
++        led.update(Some(&Rx::Inviting), WirelessProgress::Connecting, false);
++        assert_eq!(led.mode, Some(Mode::Reconnecting));
++        led.update(Some(&Rx::Receiving), WirelessProgress::Waiting, false);
++        assert_eq!(led.mode, Some(Mode::Reconnecting));
++    }
++
++    #[test]
++    fn switching_to_car_menu_keeps_session_green() {
++        for peer in [Peer::Connected, Peer::ConnectedWithoutScreen, Peer::Connected] {
++            let mode = Mode::select(Some(&Rx::Receiving), WirelessProgress::Waiting, peer, false);
++            assert_eq!(mode, Mode::Active);
++            assert_eq!(mode.intensity(Duration::from_millis(1200)), [255, 0, 0]);
++        }
++    }
++
++    #[test]
++    fn pulse_fades_out_and_back_in_on_one_channel() {
++        for (mode, channel) in [(Mode::Waiting, 2), (Mode::Reconnecting, 0)] {
++            let level = |ms| mode.intensity(Duration::from_millis(ms))[channel];
++            assert_eq!((level(0), level(1200), level(2400)), (255, 0, 255));
++            for ms in (0..1200).step_by(40) {
++                assert!(level(ms) >= level(ms + 40));
++                assert!(level(ms + 1200) <= level(ms + 1240));
++                assert!(level(ms) - level(ms + 40) <= 14);
++            }
++        }
++    }
++}
 diff --git a/c2a/catplay_c2a/src/proxy_rpc/car_manager.rs b/c2a/catplay_c2a/src/proxy_rpc/car_manager.rs
-index 491c35d..7938421 100644
+index 491c35d..23fa56d 100644
 --- a/c2a/catplay_c2a/src/proxy_rpc/car_manager.rs
 +++ b/c2a/catplay_c2a/src/proxy_rpc/car_manager.rs
-@@ -49,7 +49,10 @@ pub struct CarManager {
+@@ -30,7 +30,8 @@ use crate::{
+     },
+ };
+ 
+-use super::audio_info::filter_audio_sample_rates;
++use super::{OverlayPeerState, audio_info::filter_audio_sample_rates};
++use tokio::sync::watch;
+ 
+ pub struct CarManager {
+     // TODO dont wrap the ref with TeardownGuard...
+@@ -49,8 +50,12 @@ pub struct CarManager {
      alt_screen: AltScreenManager,
  
      modes: ModesArbiter,
@@ -680,11 +1038,37 @@ index 491c35d..7938421 100644
 +    started_at: Instant,
 +    splash_retry: Option<LazyAsync<()>>,
      night_mode: bool,
++    status: watch::Sender<(OverlayPeerState, bool)>,
  
      tx_current: Option<LazyAsync<RtspResult<()>>>,
-@@ -112,7 +115,10 @@ impl CarManager {
+     tx_queue: VecDeque<BoxFuture<'static, RtspResult<()>>>,
+@@ -82,6 +87,10 @@ enum CarManagerError {
+ }
+ 
+ impl CarManager {
++    pub(crate) fn subscribe_status(&self) -> watch::Receiver<(OverlayPeerState, bool)> {
++        self.status.subscribe()
++    }
++
+     pub async fn new(
+         car: TeardownGuard<AirPlayTransmitterProxyRef>,
+         proxy_rx: mpsc::UnboundedReceiver<TxAdapterOp>,
+@@ -99,6 +108,8 @@ impl CarManager {
+         );
+         let overlay = OverlayManager::new(width, height, fps, dpi, persist_dir);
+ 
++        let night_mode = *info.night_mode.clone().unwrap_or_default();
++
+         Ok(Self {
+             car_media_clock,
+             car_had_record: false,
+@@ -110,9 +121,13 @@ impl CarManager {
+             tx_closed: None,
+ 
              tx_queue: Default::default(),
-             night_mode: *info.night_mode.clone().unwrap_or_default(),
+-            night_mode: *info.night_mode.clone().unwrap_or_default(),
++            night_mode,
++            status: watch::channel((OverlayPeerState::Unconnected, night_mode)).0,
              modes: ModesArbiter::new(&info.modes),
 -            initial_screen_steal_attempted: false,
 +            initial_screen_steal_done: false,
@@ -694,7 +1078,27 @@ index 491c35d..7938421 100644
              error: None,
              pending_screen_setup: Default::default(),
              car_state: car,
-@@ -179,6 +185,7 @@ impl CarManager {
+@@ -154,6 +169,7 @@ impl CarManager {
+ 
+     pub async fn worker(mut self) {
+         debug!("worker start");
++        let mut last_status = (OverlayPeerState::Unconnected, self.night_mode);
+ 
+         loop {
+             if let Err(err) = self.reconcile().await {
+@@ -161,6 +177,11 @@ impl CarManager {
+                 return;
+             }
+ 
++            let status = (self.overlay.peer_state(), self.night_mode);
++            if self.status.receiver_count() > 0 && status != last_status {
++                self.status.send_replace(status);
++                last_status = status;
++            }
+             self.sleep().await.unwrap();
+         }
+     }
+@@ -179,6 +200,7 @@ impl CarManager {
              self.alt_screen,
              self.proxy_rx,
              self.pending_screen_setup,
@@ -702,7 +1106,7 @@ index 491c35d..7938421 100644
              filling_slot(&mut self.cmd_next, tx.pop_command()),
              filling_slot_value(&mut self.tx_closed, tx.closed()),
              self.iphone_peer
-@@ -222,10 +229,13 @@ impl CarManager {
+@@ -222,10 +244,13 @@ impl CarManager {
          }
  
          if let Some(os) = self.pending_screen_setup.as_mut()
@@ -718,7 +1122,7 @@ index 491c35d..7938421 100644
          }
  
          if let Some(peer) = self.iphone_peer.as_mut()
-@@ -260,12 +270,7 @@ impl CarManager {
+@@ -260,12 +285,7 @@ impl CarManager {
  
          self.flush_modes();
  
@@ -732,7 +1136,7 @@ index 491c35d..7938421 100644
          self.flush_modes();
  
          self.overlay.reconcile().await;
-@@ -277,6 +282,60 @@ impl CarManager {
+@@ -277,6 +297,60 @@ impl CarManager {
          Ok(())
      }
  
@@ -793,7 +1197,7 @@ index 491c35d..7938421 100644
      pub fn flush_modes(&mut self) {
          // This enforces very important ordering
          // iPhone takes screen: modesChanged, SETUP
-@@ -307,7 +366,14 @@ impl CarManager {
+@@ -307,7 +381,14 @@ impl CarManager {
                      tx.assert_modes(modes).await?;
  
                      warn!("Screen SETUP start");
@@ -809,7 +1213,7 @@ index 491c35d..7938421 100644
                      warn!("Screen SETUP end");
                      otx.send(screen).map_err(|_| RtspError::Closed)
                  }
-@@ -573,7 +639,7 @@ impl CarManager {
+@@ -573,7 +654,7 @@ impl CarManager {
              );
          } else {
              if command.get_type() != CommandType::ModesChanged {
@@ -818,7 +1222,7 @@ index 491c35d..7938421 100644
              }
  
              let _ = response.send(RtspResponse::new(None, HttpStatus::Ok));
-@@ -650,7 +716,7 @@ impl CarManager {
+@@ -650,7 +731,7 @@ impl CarManager {
  
          match proxy {
              ProxyType::None => {
@@ -958,6 +1362,19 @@ index 5972f61..e9d68f2 100644
 +        None
      }
  }
+diff --git a/c2a/catplay_c2a/src/proxy_rpc/overlay_manager.rs b/c2a/catplay_c2a/src/proxy_rpc/overlay_manager.rs
+index b4560c9..fa521ce 100644
+--- a/c2a/catplay_c2a/src/proxy_rpc/overlay_manager.rs
++++ b/c2a/catplay_c2a/src/proxy_rpc/overlay_manager.rs
+@@ -239,7 +239,7 @@ impl OverlayManager {
+         self.overlay_current = overlay_next.clone();
+     }
+ 
+-    fn peer_state(&self) -> OverlayPeerState {
++    pub(super) fn peer_state(&self) -> OverlayPeerState {
+         match (self.iphone_peer.is_some(), self.iphone_screen_active) {
+             (false, _) => OverlayPeerState::Unconnected,
+             (true, false) => OverlayPeerState::ConnectedWithoutScreen,
 diff --git a/c2a/catplay_c2a/src/proxy_rpc/rx_bridge.rs b/c2a/catplay_c2a/src/proxy_rpc/rx_bridge.rs
 index 5f91163..f67df0a 100644
 --- a/c2a/catplay_c2a/src/proxy_rpc/rx_bridge.rs
@@ -2210,10 +2627,82 @@ index ac1d9de..e38693b 100644
  
          if ClientSessionHelper::handle_auth(self.mfi.clone(), &packet, _handle.clone()).await? {
 diff --git a/catplay_carplay_rx_gadget/src/server_wireless.rs b/catplay_carplay_rx_gadget/src/server_wireless.rs
-index 7e3b26c..d25b754 100644
+index 7e3b26c..56dde60 100644
 --- a/catplay_carplay_rx_gadget/src/server_wireless.rs
 +++ b/catplay_carplay_rx_gadget/src/server_wireless.rs
-@@ -340,7 +340,8 @@ impl<T: AirPlayReceiverSink> Reconcilable for CarPlayWirelessGadget<T> {
+@@ -17,15 +17,27 @@ use catplay_util::{
+ };
+ use log::{debug, error, info, trace, warn};
+ use macaddr::MacAddr6;
++use tokio::sync::watch;
+ 
+ use crate::{CarPlayServerSession, CarPlaySessionIdentity};
+ 
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++pub enum WirelessProgress {
++    Waiting,
++    Searching,
++    Pairing,
++    Reconnecting,
++    Connecting,
++    Failed,
++}
++
+ /// CarPlay HeadUnit (Wireless)
+ pub struct CarPlayWirelessGadget<T: AirPlayReceiverSink> {
+     // AirPlay server
+     server: Option<AirPlayServer>,
+     // Bluetooth manager
+     bluetooth: Option<BluetoothManager>,
++    progress: watch::Sender<WirelessProgress>,
+     last_bt_peer: Option<MacAddr6>,
+     last_bt_peer_task: Option<AbortOnDropHandle<()>>,
+     name: String,
+@@ -76,6 +88,7 @@ impl<T: AirPlayReceiverSink> CarPlayWirelessGadget<T> {
+     ) -> Reconciler<Self> {
+         Reconciler::new(
+             Self {
++                progress: watch::channel(WirelessProgress::Waiting).0,
+                 last_bt_peer: None,
+                 last_bt_peer_task: None,
+                 name: name.into(),
+@@ -159,6 +172,19 @@ impl From<LocalState> for LocalStatus {
+ impl<T: AirPlayReceiverSink> CarPlayWirelessGadget<T> {
+     const RESTART_DELAY: Duration = Duration::from_millis(1000);
+ 
++    pub fn progress(&self) -> WirelessProgress {
++        if self.bluetooth.as_ref().is_some_and(BluetoothManager::is_pairing) {
++            return WirelessProgress::Pairing;
++        }
++        let progress = *self.progress.borrow();
++        if progress == WirelessProgress::Waiting
++            && self.last_bt_peer_task.as_ref().is_some_and(|task| !task.is_finished())
++        {
++            return WirelessProgress::Searching;
++        }
++        progress
++    }
++
+     pub fn get_bt_last_connect(&mut self) -> Option<MacAddr6> {
+         if let Some(bt) = self.bluetooth.as_mut() {
+             return bt.get_last_connected();
+@@ -261,7 +287,15 @@ impl<T: AirPlayReceiverSink> Reconcilable for CarPlayWirelessGadget<T> {
+             Err(ref err) => error!("Entered error state: {err:?}"),
+         };
+ 
++        if catplay_util::is_hw301() && matches!(new, Ok(LocalState::Receiving)) {
++            self.last_bt_peer_task.take();
++            self.progress.send_replace(WirelessProgress::Waiting);
++        }
+         if new.is_err() {
++            if catplay_util::is_hw301() {
++                self.last_bt_peer_task.take();
++            }
++            self.progress = watch::channel(WirelessProgress::Waiting).0;
+             debug!("Cleaning up due to error state");
+             if let Some(mut server) = self.server.take() {
+                 server.shutdown().await;
+@@ -340,11 +374,16 @@ impl<T: AirPlayReceiverSink> Reconcilable for CarPlayWirelessGadget<T> {
                      wifi_channel: self.channel,
                      is_usb_transport: false,
                      has_gps: true,
@@ -2223,7 +2712,16 @@ index 7e3b26c..d25b754 100644
                      ..CarPlaySessionIdentity::default()
                  };
  
-@@ -373,6 +374,18 @@ impl<T: AirPlayReceiverSink> Reconcilable for CarPlayWirelessGadget<T> {
+-                let cb = move || CarPlayServerSession::new(mfi.clone(), identity.clone()).0;
++                let progress = self.progress.clone();
++                let cb = move || {
++                    progress.send_replace(WirelessProgress::Connecting);
++                    CarPlayServerSession::new(mfi.clone(), identity.clone()).0
++                };
+                 let mut mgr = BluetoothManager::new(false, true, true, hci, cb);
+                 mgr.start()
+                     .await
+@@ -373,6 +412,18 @@ impl<T: AirPlayReceiverSink> Reconcilable for CarPlayWirelessGadget<T> {
                      .into();
                  }
  
@@ -2242,7 +2740,17 @@ index 7e3b26c..d25b754 100644
                  LocalState::WaitingForInterface { iface: self.iface.clone() }.into()
              }
              LocalState::WaitingForInterface { iface } => {
-@@ -473,18 +486,58 @@ impl<T: AirPlayReceiverSink> Reconcilable for CarPlayWirelessGadget<T> {
+@@ -466,6 +517,9 @@ impl<T: AirPlayReceiverSink> Reconcilable for CarPlayWirelessGadget<T> {
+                 if self.last_bt_peer_task.is_none() {
+                     let hci = hci.clone();
+                     let peer_mac = *peer_mac;
++                    let progress = self.progress.clone();
++                    // Paging a cached phone at boot is still the first connection.
++                    let retry_progress = *progress.borrow();
+                     let task = spawn(async move {
+                         const INVITE_DEADLINE: Duration = Duration::from_millis(60000);
+                         const INVITE_RETRY: Duration = Duration::from_millis(100);
+@@ -473,24 +527,70 @@ impl<T: AirPlayReceiverSink> Reconcilable for CarPlayWirelessGadget<T> {
                          // arrives late (or turns Bluetooth on late) still gets reconnected. The task is
                          // dropped, and the paging stops, once a session is received.
                          const INVITE_RETRY_SLOW: Duration = Duration::from_millis(10000);
@@ -2278,15 +2786,20 @@ index 7e3b26c..d25b754 100644
 +                                    // up the CarPlay session. Re-paging here (calling Connect again on
 +                                    // an establishing link) tears the session down and regressed the
 +                                    // reconnect into a black screen, so return instead of looping.
++                                    progress.send_replace(WirelessProgress::Connecting);
 +                                    info!("Reconnected iAP2 profile to iPhone peer {peer_mac}");
                                      return;
                                  }
 +                                Err(err) if err.is_key_missing() => {
++                                    progress.send_replace(WirelessProgress::Failed);
 +                                    warn!("iPhone {peer_mac} has forgotten us, leaving it {FORGOTTEN_PAUSE:?} to pair again");
 +                                    if let Err(err) = BluetoothManager::reopen_pairing(&hci).await {
 +                                        warn!("Failed to reopen pairing: {err:?}");
 +                                    }
 +                                    sleep(FORGOTTEN_PAUSE).await;
++                                    if *progress.borrow() == WirelessProgress::Failed {
++                                        progress.send_replace(retry_progress);
++                                    }
 +                                    continue;
 +                                }
                                  Err(err) => {
@@ -2302,6 +2815,32 @@ index 7e3b26c..d25b754 100644
                                      last_err.replace(err);
                                  }
                              }
+ 
+                             let remaining = invite_deadline.saturating_duration_since(Instant::now());
+                             if remaining.is_zero() {
++                                progress.send_replace(WirelessProgress::Failed);
+                                 if !slow {
+                                     slow = true;
+                                     if let Some(err) = last_err.as_ref() {
+@@ -534,8 +634,8 @@ impl<T: AirPlayReceiverSink> Reconcilable for CarPlayWirelessGadget<T> {
+                     return LocalError::UnexpectedState.into();
+                 };
+ 
+-                if _status == &LocalState::Receiving {
+-                    self.last_bt_peer_task.take(); // Stop last connect task now
++                if _status == &LocalState::Receiving && !catplay_util::is_hw301() {
++                    self.last_bt_peer_task.take();
+                 }
+ 
+                 server.stop_inviting();
+@@ -548,6 +648,7 @@ impl<T: AirPlayReceiverSink> Reconcilable for CarPlayWirelessGadget<T> {
+                     && let Some(peer_mac) = self.get_bt_last_connect().or(self.last_bt_peer)
+                 {
+                     info!("Session ended, reconnecting to iPhone peer {peer_mac}");
++                    self.progress.send_replace(WirelessProgress::Reconnecting);
+                     return LocalState::StartingLastConnect {
+                         hci: self.hci.clone(),
+                         mac,
 diff --git a/catplay_carplay_tx_gadget/src/carplay_client_session.rs b/catplay_carplay_tx_gadget/src/carplay_client_session.rs
 index 2c748d1..de48d64 100644
 --- a/catplay_carplay_tx_gadget/src/carplay_client_session.rs
@@ -4442,3 +4981,42 @@ index 794be5b..10820f8 100644
 +        std::fs::remove_dir_all(&dir).unwrap();
 +    }
 +}
+diff --git a/core/catplay_util/src/lib.rs b/core/catplay_util/src/lib.rs
+index 1323c08..67a592a 100644
+--- a/core/catplay_util/src/lib.rs
++++ b/core/catplay_util/src/lib.rs
+@@ -5,3 +5,12 @@ pub use arc_box::*;
+ pub use mod_seq::*;
+ 
+ pub use catplay_async::*;
++
++pub fn is_hw301() -> bool {
++    static HW301: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
++        std::fs::read("/proc/device-tree/compatible")
++            .or_else(|_| std::fs::read("/sys/firmware/devicetree/base/compatible"))
++            .is_ok_and(|data| data.split(|&b| b == 0).any(|id| id == b"catplay,v851se-rtl8733bs-hw301"))
++    });
++    *HW301
++}
+diff --git a/c2a/catplay_c2a/src/ui/ui_state.rs b/c2a/catplay_c2a/src/ui/ui_state.rs
+index 1991ee6..40f19b0 100644
+--- a/c2a/catplay_c2a/src/ui/ui_state.rs
++++ b/c2a/catplay_c2a/src/ui/ui_state.rs
+@@ -19,7 +19,7 @@ const ASSET_OPS: [RenderOp; 2] = [
+ ];
+
+ #[cfg(not(debug_assertions))]
+-const BG_COLOR: u32 = 0x000055FF;
++const BG_COLOR: u32 = 0x000000FF;
+ #[cfg(debug_assertions)]
+ const BG_COLOR: u32 = 0xFF0000FF;
+
+@@ -40,7 +40,7 @@ impl UiState {
+     }
+
+     pub fn cache_hash(&self) -> String {
+-        format!("{CACHE_VERSION}:{self}")
++        format!("{CACHE_VERSION}:{BG_COLOR:08x}:{self}")
+     }
+
+     pub fn as_ops(&self) -> Vec<RenderOp> {
