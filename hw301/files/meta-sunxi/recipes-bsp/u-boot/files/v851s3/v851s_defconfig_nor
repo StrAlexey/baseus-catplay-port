@@ -1,0 +1,13 @@
+# NOR boot overlay for v851-main: the Baseus dongle has a W25Q128 SPI NOR
+# (16 MiB) instead of the AIC SPI NAND the base defconfig targets. Boot boot0
+# straight from NOR via the non-DM sunxi SPI SPL loader; the FIT lives at 0x20000.
+CONFIG_SPL_SPI_SUNXI=y
+CONFIG_SYS_SPI_U_BOOT_OFFS=0x20000
+# CONFIG_SPL_SUNXI_SPIF_NAND is not set
+# CONFIG_MTD_SPI_NAND is not set
+CONFIG_SPI_FLASH=y
+CONFIG_SPI_FLASH_WINBOND=y
+CONFIG_DM_SPI=y
+CONFIG_DM_SPI_FLASH=y
+CONFIG_SPI_SUNXI=y
+CONFIG_CMD_SF=y
